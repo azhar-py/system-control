@@ -33,12 +33,14 @@ All builds and older versions: [Releases page](https://github.com/azhar-py/syste
 
 1. **On each PC to manage:** download and run `agent.exe`.
    - Allow the Windows Firewall prompt for **Private networks**.
-   - Choose **Yes** when asked to start with Windows (so the PC is always available).
+   - Choose **Yes** in the **one-time setup** question. This is the only permission you give: after that the
+     agent starts silently in the background every time Windows starts, with no questions.
    - Note the **6-digit PIN** shown in its window.
 2. **On your PC:** download and run `control.exe`.
 3. The managed PC appears in the list. Click it, enter the PIN **once**, and you're connected.
 
-After pairing, everything is automatic: when a PC starts, its agent starts and the controller connects by itself.
+After pairing, everything is automatic: when a PC starts and you log in, its agent starts silently in the
+background and the controller connects by itself. Nothing needs to be clicked on either side.
 
 ## How it works
 
@@ -62,7 +64,11 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 - **Allow others to listen to this PC's microphone** checkbox (on by default; untick to block it).
 - **Start with Windows** checkbox.
 - **Reset PIN / forget controllers** to revoke all access.
-- Closing the window only hides it to the tray. Right-click the tray icon → **Quit** to stop the agent.
+- Closing the window only hides it to the tray; the agent keeps running.
+- **Quit needs the pairing PIN** (window button or tray menu), so nobody can close it by accident. Windows Task
+  Manager can still end the process.
+- **Restarts and network changes:** on every start it refreshes its Windows startup entry, and if the WiFi
+  connects late or the PC gets a new IP address it re-announces itself within ~10 seconds.
 
 **Windows notifications** pop up on the managed PC whenever:
 
@@ -98,7 +104,7 @@ Settings and the log live in `%APPDATA%\SystemControl\` (`agent.json`, `agent.lo
 |---|---|
 | **Device list** | Remembers your PCs between runs. Colored dot + status: *Connected*, *Not paired - click to pair*, *Offline*, *Shut down*, *Restarting...*, *Asleep* |
 | **Add by IP...** | Add a PC manually (use it if automatic discovery is blocked by your router) |
-| **Remove** | Forget a PC and its pairing |
+| **Unlink** | Removes a PC from the list **and** tells the PC to forget this controller (if the PC is offline it keeps trusting you until its PIN is reset) |
 | **Start screen view** | Live view. Quality: Low / Medium / High (speed vs sharpness) |
 | **Remote control** checkbox | Your mouse and keyboard go to the remote PC while over the screen view. Untick to get them back |
 | **🔊 Hear PC sound** | Plays what the remote PC is playing (YouTube, music, a call) on your speakers |
@@ -141,6 +147,8 @@ PyInstaller can't build Windows programs from Linux or macOS.
 - **Shows Offline but the PC is on**: check the agent is running (tray icon) and Windows Firewall allows
   it (TCP 8765, and UDP 5353 for discovery) on the *Private* profile.
 - **"Too many attempts"**: 5 wrong PINs lock that address for 60 seconds.
+- **PC doesn't come back after a restart**: the agent starts when a user *logs in* (not at the login screen).
+  If you declined the one-time setup, tick **Start with Windows** in the agent window.
 - **Agent says it could not run**: another copy is already using port 8765.
 - **Clicks land in the wrong place**: only the primary monitor is controlled.
 - **Remote control doesn't affect some windows**: Windows blocks input to apps running as administrator

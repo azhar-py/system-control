@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.1: Silent background agent, protected Quit, Unlink
+- **One-time permission.** The first run asks a single question explaining everything the agent may do. After
+  *Yes* the agent starts with Windows silently in the background and never asks again.
+- **Self-healing auto-start.** Each start refreshes the Windows startup entry, so moving or updating
+  `agent.exe` does not break it.
+- **Quit needs the PIN.** The agent can't be closed by accident or by someone at the PC; closing the window
+  only hides it.
+- **Network changes.** If the WiFi connects late after boot or the PC gets a new IP address, the agent
+  re-announces itself within about 10 seconds, so the controller finds it again.
+- **Unlink.** The controller's *Unlink* button removes the PC and also makes the agent forget that
+  controller. The agent shows a notification.
+
 ## v0.3.0: Sound and voice
 - **Hear PC sound**: what the managed PC plays (YouTube, music, calls) plays on your PC. It records the
   speakers' output, so no extra hardware or cable is needed.

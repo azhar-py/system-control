@@ -1,9 +1,10 @@
 """Agent window + system-tray icon + Windows notifications (tkinter + pystray)."""
+import hmac
 import logging
 import os
 import queue
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 from PIL import Image, ImageDraw
 
@@ -128,7 +129,7 @@ class AgentUI:
         row = ttk.Frame(r)
         row.pack(fill="x", pady=12, **pad)
         ttk.Button(row, text="Hide to tray", command=self.hide).pack(side="left")
-        ttk.Button(row, text="Quit agent", command=self.quit).pack(side="right")
+        ttk.Button(row, text="Quit agent (needs PIN)", command=self.request_quit).pack(side="right")
 
     # ------------------------------------------------------------ actions
     def post(self, cmd: str):  # thread-safe
@@ -146,6 +147,18 @@ class AgentUI:
         self.tray.stop()
         os._exit(0)
 
+    def request_quit(self):
+        """Stopping the agent needs the pairing PIN, so it cannot be closed by accident or by a passer-by."""
+        self.show()
+        pin = simpledialog.askstring("Quit agent", "While the agent runs this PC stays reachable from your Controller.\n"
+                                     "Enter the pairing PIN to stop it:", show="*", parent=self.root)
+        if pin is None:
+            return
+        if hmac.compare_digest(pin.strip(), self.agent.pin):
+            self.quit()
+        else:
+            messagebox.showerror("Quit agent", "Wrong PIN. The agent keeps running.", parent=self.root)
+
     def copy_pin(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.agent.pin)
@@ -158,20 +171,36 @@ class AgentUI:
     def toggle_auto(self):
         try:
             set_autostart(self.auto.get())
+            self.agent.cfg["autostart"] = bool(self.auto.get())
+            self.agent.save_cfg()
             self.agent.emit("Will start with Windows" if self.auto.get() else "Will no longer start with Windows")
         except Exception as e:
             self.auto.set(is_autostart())
             messagebox.showerror("Startup", str(e), parent=self.root)
 
     def _first_run(self):
-        if not IS_WINDOWS or self.agent.cfg.get("autostart_asked"):
+        """One-time permission. Afterwards the agent starts silently with Windows and never asks again."""
+        if not IS_WINDOWS:
+            return
+        if self.agent.cfg.get("autostart"):  # already granted: re-register with the current .exe path (self-heal)
+            try:
+                set_autostart(True)
+            except Exception:
+                log.exception("could not refresh the startup entry")
+            return
+        if self.agent.cfg.get("autostart_asked"):
             return
         self.agent.cfg["autostart_asked"] = True
         self.agent.save_cfg()
-        if messagebox.askyesno("SystemControl Agent",
-                               "Start the agent automatically when Windows starts?\n\n"
-                               "It runs quietly in the tray so this PC always shows up in your Controller.",
-                               parent=self.root):
+        if messagebox.askyesno(
+                "SystemControl Agent: one-time setup",
+                "Allow this PC to be managed from your Controller?\n\n"
+                "If you choose Yes, the agent will:\n"
+                " - start automatically with Windows, silently in the background (no more questions)\n"
+                " - show notifications when a controller connects\n"
+                " - let paired controllers view the screen, use mouse/keyboard, play/record sound,\n"
+                "   change the wallpaper and lock or shut down this PC\n\n"
+                "You can change this any time in the agent window.", parent=self.root):
             self.auto.set(True)
             self.toggle_auto()
 
@@ -206,7 +235,7 @@ class AgentUI:
                 if cmd == "show":
                     self.show()
                 elif cmd == "quit":
-                    self.quit()
+                    self.request_quit()
         except queue.Empty:
             pass
         self.root.after(250, self.poll)

@@ -81,6 +81,18 @@ try:
         assert msg[0] == 1; Image.open(io.BytesIO(msg[1:])).verify(); print("screen frame ok", len(msg), "bytes")
     else:
         print("screen not available here:", msg)
+    # ---- unlink: the agent forgets this controller and refuses its token afterwards
+    ws2.send(json.dumps({"cmd": "screen_stop"})); time.sleep(0.4)
+    ws2.send(json.dumps({"cmd": "unpair"}))
+    while True:
+        m = ws2.recv(timeout=5)
+        if not isinstance(m, bytes):
+            m = json.loads(m)
+            if m.get("cmd") == "unpair": assert m["ok"]; break
+    ws3 = connect(f"ws://127.0.0.1:{port}", proxy=None, legacy=True); recv(ws3)
+    ws3.send(json.dumps({"cmd": "auth", "token": token})); r = recv(ws3)
+    assert r["type"] == "auth_failed" and r["reason"] == "Not paired", r
+    print("unlink ok: agent forgot the controller")
     print("ALL PASSED")
 finally:
     agent.terminate()

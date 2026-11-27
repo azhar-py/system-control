@@ -663,7 +663,7 @@ class MainWindow(QMainWindow):
         self.list.itemClicked.connect(self.on_click)
         add = QPushButton("Add by IP...")
         add.clicked.connect(self.add_manual)
-        rem = QPushButton("Remove")
+        rem = QPushButton("Unlink")
         rem.clicked.connect(self.remove_selected)
         left = QWidget()
         ll = QVBoxLayout(left)
@@ -788,10 +788,29 @@ class MainWindow(QMainWindow):
 
     def remove_selected(self):
         dev = self.selected()
-        if dev and QMessageBox.question(self, "Remove", f"Remove {dev.name} from the list?") == QMessageBox.StandardButton.Yes:
-            self.remove_device(dev)
-            self.tokens.pop(dev.id, None)
+        if not dev:
+            return
+        note = ("\n\nThe PC will also forget this controller." if dev.state == ONLINE else
+                "\n\nThe PC is offline, so it keeps trusting this controller until you reset its PIN.")
+        if QMessageBox.question(self, "Unlink", f"Unlink {dev.name} and remove it from the list?{note}") \
+                == QMessageBox.StandardButton.Yes:
+            self.unlink_device(dev)
+
+    def unlink_device(self, dev: Device, delay_ms: int = 700):
+        """Tell the PC to forget this controller (if reachable), then drop it from the list."""
+        dev_id, name = dev.id, dev.name
+        if dev.state == ONLINE and dev.send({"cmd": "unpair"}):
+            self.statusBar().showMessage(f"Unlinking {name}...", 5000)
+        else:
+            delay_ms = 0
+
+        def finish():
+            if dev in self.devices.values():
+                self.remove_device(dev)
+            self.tokens.pop(dev_id, None)
             self.persist()
+            self.statusBar().showMessage(f"{name} unlinked", 6000)
+        QTimer.singleShot(delay_ms, finish) if delay_ms else finish()
 
     def remove_device(self, dev: Device):
         if self.panel.dev is dev:

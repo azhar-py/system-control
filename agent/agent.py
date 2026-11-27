@@ -66,6 +66,7 @@ class Agent:
         self.capture_pool = ThreadPoolExecutor(max_workers=1)
         self.failures: dict[str, tuple[int, float]] = {}  # ip -> (count, locked_until)
         self.azc = None
+        self._ip = ""
         self.loop = None
         self.events: queue.Queue = queue.Queue()  # consumed by the UI: ("log", time, text) / ("sessions", [..])
         self.notify_cb = None  # set by the UI: callable(title, text) -> Windows notification
@@ -201,7 +202,7 @@ class Agent:
         return ok
 
     async def _authenticate(self, ws, ip: str, data: dict):
-        """Returns the controller's name when authenticated, else None."""
+        """Returns (controller name, token) when authenticated, else None."""
         cmd = data.get("cmd")
         if cmd not in ("auth", "pair"):
             await ws.send(json.dumps({"type": "auth_required"}))
@@ -213,7 +214,7 @@ class Agent:
             token = str(data.get("token", ""))
             if token and self._token_ok(token):
                 await ws.send(json.dumps({"type": "auth_ok", "info": self.info()}))
-                return str(data.get("name") or ip)[:60]
+                return str(data.get("name") or ip)[:60], token
             await ws.send(json.dumps({"type": "auth_failed", "reason": "Not paired"}))
             return None
         # cmd == "pair"
@@ -225,7 +226,7 @@ class Agent:
             name = str(data.get("name") or ip)[:60]
             self.emit(f"Paired with new controller: {name} ({ip})", notify=True)
             await ws.send(json.dumps({"type": "paired", "token": token, "info": self.info()}))
-            return name
+            return name, token
         self._record_failure(ip)
         self.emit(f"Wrong PIN attempt from {ip}", notify=True)
         await ws.send(json.dumps({"type": "auth_failed", "reason": "Wrong PIN"}))
@@ -251,9 +252,11 @@ class Agent:
                 except ValueError:
                     continue
                 if sess is None:
-                    name = await self._authenticate(ws, ip, data)
-                    if name is not None:
-                        sess = {"ws": ws, "ip": ip, "name": name, "input": False, "audio": {}, "voice": None}
+                    auth = await self._authenticate(ws, ip, data)
+                    if auth is not None:
+                        name, token = auth
+                        sess = {"ws": ws, "ip": ip, "name": name, "token": token, "input": False, "audio": {},
+                                "voice": None}
                         self.sessions[id(ws)] = sess
                         self.emit(f"Controller connected: {name} ({ip})", notify=True)
                         self._publish_sessions()
@@ -303,6 +306,13 @@ class Agent:
                 if not sess["input"]:
                     sess["input"] = True
                     self.emit(f"{who} is controlling this PC (mouse/keyboard)", notify=True)
+            elif cmd == "unpair":  # the controller removes this PC: forget its token and disconnect
+                if sess["token"] in self.cfg["tokens"]:
+                    self.cfg["tokens"].remove(sess["token"])
+                    self.save_cfg()
+                self.emit(f"{who} unlinked itself from this PC", notify=True)
+                await self._reply(ws, cmd, detail="unlinked")
+                await ws.close(code=1000, reason="unlinked")
             elif cmd == "audio_start":
                 detail = await self._audio_start(ws, str(data.get("source")), sess)
                 await self._reply(ws, cmd, detail=detail)
@@ -386,10 +396,9 @@ class Agent:
             old.unlink(missing_ok=True)  # keep only the latest few
 
     # ---------------------------------------------------------------- discovery + run
-    async def _advertise(self):
-        ip = local_ip()
+    def _service_info(self, ip: str) -> ServiceInfo:
         host = self.name.replace(".", "-")
-        info = ServiceInfo(
+        return ServiceInfo(
             SERVICE_TYPE,
             f"{host}-{self.cfg['id'][:6]}.{SERVICE_TYPE}",
             addresses=[socket.inet_aton(ip)],
@@ -397,18 +406,36 @@ class Agent:
             properties={"id": self.cfg["id"], "name": self.name, "os": platform.system(), "v": VERSION},
             server=f"{host}.local.",
         )
+
+    async def _advertise(self):
+        self._ip = local_ip()
         self.azc = AsyncZeroconf(ip_version=IPVersion.V4Only)
-        await self.azc.async_register_service(info)
-        log.info("advertising %s on %s:%d", self.name, ip, self.port)
+        await self.azc.async_register_service(self._service_info(self._ip))
+        log.info("advertising %s on %s:%d", self.name, self._ip, self.port)
+
+    async def _watch_network(self):
+        """After a reboot the WiFi may connect late, or the PC may get a new address: re-announce when it changes."""
+        while True:
+            await asyncio.sleep(10)
+            try:
+                ip = local_ip()
+                if ip != self._ip:
+                    await self.azc.async_update_service(self._service_info(ip))
+                    log.info("network address changed %s -> %s, re-advertised", self._ip, ip)
+                    self._ip = ip
+            except Exception:
+                log.exception("could not re-advertise")
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
         async with websockets.serve(self.handler, "0.0.0.0", self.port, max_size=MAX_MESSAGE):
             await self._advertise()
             self.emit(f"Agent started: visible on the network as '{self.name}'")
+            watcher = asyncio.create_task(self._watch_network())
             try:
                 await asyncio.Future()
             finally:
+                watcher.cancel()
                 await self.azc.async_close()
 
 

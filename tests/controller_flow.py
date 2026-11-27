@@ -69,5 +69,17 @@ print("5. shutdown command -> note:", dev.note)
 agent.terminate(); agent.wait()
 wait(lambda: dev.state == OFFLINE, 15, "offline after shutdown")
 print("   list shows:", repr(win.items[dev.key].text().replace("\n", " | ")))
+agent, _ = start_agent()             # unlink from the controller while the PC is online
+wait(lambda: dev.state == ONLINE, 20, "online again before unlink")
+import json
+cfg = os.path.join(appdata, "SystemControl", "agent.json")
+assert json.load(open(cfg))["tokens"], "agent should trust the controller before unlink"
+dev_id = dev.id
+win.unlink_device(dev, delay_ms=500)
+wait(lambda: dev.key not in win.devices, 8, "device removed from the list")
+assert dev_id not in win.tokens
+wait(lambda: json.load(open(cfg))["tokens"] == [], 5, "agent forgot the controller")
+print("6. unlink ok: removed from list, controller token dropped, agent forgot the controller")
+agent.terminate(); agent.wait()
 win.close()
 print("FLOW PASSED")
