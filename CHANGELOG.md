@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.2: Shorter installer names
+- Installers are now named **Controller-Setup.exe** and **Agent-Setup.exe** (was
+  SystemControl-Controller-Setup.exe / SystemControl-Agent-Setup.exe).
+
 ## v0.4.1: Windows installers
 - Proper **setup programs** built with Inno Setup, so there is a real install step:
   - **SystemControl-Controller-Setup.exe** installs the controller and creates a **desktop icon**.

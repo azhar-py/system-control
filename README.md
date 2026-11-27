@@ -21,8 +21,8 @@ No Python needed. Use the **installers** (recommended) — each runs a normal Ne
 
 | Installer | Install it on | What it does | Download |
 |---|---|---|---|
-| **Controller Setup** | your own PC | Installs and puts a **desktop icon** you double-click | [**SystemControl-Controller-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControl-Controller-Setup.exe) |
-| **Agent Setup** | every PC you want to manage | Installs and runs **in the background** (no desktop icon), starts with Windows automatically | [**SystemControl-Agent-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControl-Agent-Setup.exe) |
+| **Controller Setup** | your own PC | Installs and puts a **desktop icon** you double-click | [**Controller-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/Controller-Setup.exe) |
+| **Agent Setup** | every PC you want to manage | Installs and runs **in the background** (no desktop icon), starts with Windows automatically | [**Agent-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/Agent-Setup.exe) |
 
 Prefer no installer? The plain programs are also on the
 [Releases page](https://github.com/azhar-py/system-control/releases):
@@ -34,12 +34,12 @@ Prefer no installer? The plain programs are also on the
 
 ## Quick start
 
-1. **On each PC to manage:** run **SystemControl-Agent-Setup.exe**.
+1. **On each PC to manage:** run **Agent-Setup.exe**.
    - It installs the agent and starts it in the background. There is **no desktop icon** by design.
    - Allow the Windows Firewall prompt for **Private networks**.
    - The first launch shows a **one-time setup** window with the **6-digit PIN**. Choose **Yes** to let it
      run at every login. Note the PIN, then you can close the window — it keeps running in the tray.
-2. **On your PC:** run **SystemControl-Controller-Setup.exe**, then open **SystemControl Controller** from
+2. **On your PC:** run **Controller-Setup.exe**, then open **SystemControl Controller** from
    the new **desktop icon**.
 3. The managed PC appears in the list. Click it, enter the PIN **once**, and you're connected.
 

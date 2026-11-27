@@ -76,21 +76,21 @@ jobs:
             awk -v v="${TAG#v}" '/^## /{p=(index($0,"v" v)>0)} p' CHANGELOG.md > notes.md
             [ -s notes.md ] || echo "Windows programs built from tag $TAG." > notes.md
             gh release create "$TAG" \
-              dist/SystemControl-Controller-Setup.exe dist/SystemControl-Agent-Setup.exe \
+              dist/Controller-Setup.exe dist/Agent-Setup.exe \
               dist/agent.exe dist/control.exe \
               --title "SystemControl $TAG" --notes-file notes.md
           else
             TAG=latest
             gh release delete "$TAG" --cleanup-tag --yes || true
             gh release create "$TAG" \
-              dist/SystemControl-Controller-Setup.exe dist/SystemControl-Agent-Setup.exe \
+              dist/Controller-Setup.exe dist/Agent-Setup.exe \
               dist/agent.exe dist/control.exe \
               --target "$GITHUB_SHA" --title "SystemControl (latest build)" \
               --notes "Automatic build of the newest code (commit ${GITHUB_SHA::7}).
 
           **Installers (recommended):**
-          - **SystemControl-Controller-Setup.exe**: install on your own PC (adds a desktop icon).
-          - **SystemControl-Agent-Setup.exe**: install on each PC you want to manage (runs in the background, no icon).
+          - **Controller-Setup.exe**: install on your own PC (adds a desktop icon).
+          - **Agent-Setup.exe**: install on each PC you want to manage (runs in the background, no icon).
 
           **Plain programs (no installer):**
           - **control.exe** / **agent.exe**."
