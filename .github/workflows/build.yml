@@ -56,9 +56,11 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             TAG="$GITHUB_REF_NAME"
-            TITLE="SystemControl $TAG"
+            # release notes = the matching section of CHANGELOG.md
+            awk -v v="${TAG#v}" '/^## /{p=(index($0,"v" v)>0)} p' CHANGELOG.md > notes.md
+            [ -s notes.md ] || echo "Windows programs built from tag $TAG." > notes.md
             gh release create "$TAG" dist/SystemControlAgent.exe dist/SystemControlController.exe \
-              --title "$TITLE" --notes "Windows programs built from tag $TAG."
+              --title "SystemControl $TAG" --notes-file notes.md
           else
             TAG=latest
             gh release delete "$TAG" --cleanup-tag --yes || true
