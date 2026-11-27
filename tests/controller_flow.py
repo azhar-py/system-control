@@ -5,6 +5,7 @@ import os, subprocess, sys, tempfile, time
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 appdata = tempfile.mkdtemp()
 os.environ["APPDATA"] = appdata
+os.environ["SYSTEMCONTROL_FAKE_AUDIO"] = "1"
 from PyQt6.QtWidgets import QApplication
 from controller.controller import MainWindow, OFFLINE, ONLINE, UNPAIRED
 
@@ -50,6 +51,19 @@ assert pin2 == pin
 wait(lambda: dev.state == ONLINE, 20, "automatic reconnect")
 print("4. agent started again -> reconnected automatically with no PIN ok")
 
+results = []
+dev.result.connect(lambda c, ok, d: results.append((c, ok, d)))
+assert dev.audio_start("system")
+wait(lambda: dev.players and next(iter(dev.players.values())).received_bytes > 20000, 8, "sound arriving from the PC")
+print("4b. hearing PC sound ok:", next(iter(dev.players.values())).received_bytes, "bytes received")
+assert dev.audio_start("mic"); pump(0.6); assert len(dev.players) == 2
+dev.audio_stop("system"); dev.audio_stop("mic"); assert not dev.players
+assert dev.talk_start(); pump(0.8); dev.talk_stop()
+wait(lambda: any(c == "voice_stop" and ok for c, ok, d in results), 5, "voice_stop result")
+print("4c. talking to PC ok:", [d for c, ok, d in results if c == "voice_stop"][0])
+failed = []
+dev.audio_failed.connect(failed.append)
+dev.send({"cmd": "audio_start", "source": "bogus"}); wait(lambda: failed == ["bogus"], 5, "audio_failed signal")
 dev.send({"cmd": "shutdown"}); wait(lambda: dev.note == "Shut down", 5, "shutdown note")
 print("5. shutdown command -> note:", dev.note)
 agent.terminate(); agent.wait()

@@ -6,7 +6,8 @@ import PyInstaller.__main__ as pyi
 
 DATA = f"assets{os.pathsep}assets"  # icons are also used inside the app windows
 COMMON = ["--noconfirm", "--clean", "--onefile", "--windowed", "--add-data", DATA,
-          "--collect-submodules", "zeroconf", "--collect-submodules", "websockets"]
+          "--collect-submodules", "zeroconf", "--collect-submodules", "websockets",
+          "--collect-all", "soundcard"]  # soundcard ships C header files it needs at runtime
 
 pyi.run(COMMON + ["--name", "agent", "--icon", "assets/agent.ico",
                   "--hidden-import", "pystray._win32",

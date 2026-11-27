@@ -10,6 +10,8 @@ running the **Agent** (online or offline), and then:
 - 🖼️ change their desktop wallpaper
 - 🔒 lock, sleep, restart or shut them down
 - 💬 pop up a message on their screen
+- 🔊 **hear their sound** (YouTube, music, calls) and 🎤 **their microphone** on your PC
+- 🗣 **talk to them**: your voice plays on their speakers
 
 > **Use only on PCs you own or have permission to manage.** Read [Security](#security) first.
 
@@ -57,6 +59,7 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 - **Pairing PIN** to enter in the controller the first time (with *Copy PIN*).
 - **Connected controllers** list, updated live.
 - **Activity log** of everything that happens.
+- **Allow others to listen to this PC's microphone** checkbox (on by default; untick to block it).
 - **Start with Windows** checkbox.
 - **Reset PIN / forget controllers** to revoke all access.
 - Closing the window only hides it to the tray. Right-click the tray icon → **Quit** to stop the agent.
@@ -71,6 +74,8 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 | Wallpaper is changed | "Wallpaper changed by NAME" |
 | Lock / sleep / restart / shut down | "NAME requested: shutdown" |
 | New pairing or a wrong PIN | "Paired with new controller…" / "Wrong PIN attempt…" |
+| Someone listens to the PC's sound or microphone | "NAME is listening to this PC's sound / microphone" |
+| Someone speaks through the PC's speakers | "NAME is speaking to this PC" |
 | A message is sent | A message box with the text |
 
 Agent options (run from a terminal, or add to a shortcut):
@@ -80,6 +85,7 @@ Agent options (run from a terminal, or add to a shortcut):
 | `--background` | Start hidden in the tray (used by auto-start) |
 | `--no-gui` | Headless: no window or tray |
 | `--no-input` | Refuse remote mouse/keyboard control on this PC |
+| `--no-audio` | Refuse all audio: listening to sound/microphone and playing voice |
 | `--install-startup` / `--remove-startup` | Add / remove the Windows auto-start entry |
 | `--dry-run` | Log actions instead of doing them (testing) |
 | `--port N` | Use a different port (default 8765) |
@@ -95,6 +101,9 @@ Settings and the log live in `%APPDATA%\SystemControl\` (`agent.json`, `agent.lo
 | **Remove** | Forget a PC and its pairing |
 | **Start screen view** | Live view. Quality: Low / Medium / High (speed vs sharpness) |
 | **Remote control** checkbox | Your mouse and keyboard go to the remote PC while over the screen view. Untick to get them back |
+| **🔊 Hear PC sound** | Plays what the remote PC is playing (YouTube, music, a call) on your speakers |
+| **🎤 Hear PC microphone** | Plays the remote PC's microphone on your speakers |
+| **🗣 Talk to PC** | While ticked, your microphone is sent and plays on the remote PC's speakers |
 | **Change wallpaper** | Pick an image (up to 30 MB) and it becomes the remote desktop background |
 | **Send message** | Shows a pop-up with your text on the remote PC |
 | **Lock** | Locks the remote PC |
@@ -136,6 +145,10 @@ PyInstaller can't build Windows programs from Linux or macOS.
 - **Clicks land in the wrong place**: only the primary monitor is controlled.
 - **Remote control doesn't affect some windows**: Windows blocks input to apps running as administrator
   unless the agent is also run as administrator. Ctrl+Alt+Del and the login screen can't be controlled.
+- **No sound / "cannot open the microphone"**: the PC needs working speakers (for *PC sound*) or a
+  microphone. On Windows 10/11 check *Settings → Privacy → Microphone → Let desktop apps access your
+  microphone*. If "Talk to PC" fails, check *your* PC's microphone permission too.
+- **Sound is delayed or choppy**: audio is raw (not compressed) and buffered ~100 ms; weak WiFi adds delay.
 - **No notifications**: check Windows *Settings → System → Notifications* and that Focus Assist /
   Do Not Disturb is off.
 
@@ -145,7 +158,9 @@ PyInstaller can't build Windows programs from Linux or macOS.
 - After pairing, the controller gets a random token stored per device. *Reset PIN* revokes all tokens.
 - **Traffic is not encrypted yet** (no TLS). Use it only on a trusted home or office network, never on
   public WiFi or over the internet. Don't expose port 8765 to the internet.
-- The agent always notifies the PC's user when someone connects, views the screen or takes control.
+- The agent always notifies the PC's user when someone connects, views the screen, takes control,
+  listens to its sound/microphone or speaks to it. Listening to the microphone can be switched off in the
+  agent window, and `--no-audio` disables all audio.
 - Run the agent only on PCs you own or are authorized to manage, and tell their users.
 
 ## Project layout
@@ -154,7 +169,7 @@ PyInstaller can't build Windows programs from Linux or macOS.
 agent/        agent.py (server, pairing, commands), ui.py (window, tray, notifications),
               actions.py (Windows actions), screen.py (capture), inputctl.py (mouse/keyboard)
 controller/   controller.py (PyQt6 app: device list, auto-reconnect, remote screen)
-common/       protocol.py (shared constants and helpers)
+common/       protocol.py (shared constants and helpers), audio.py (capture/playback)
 tests/        e2e.py (agent protocol), controller_flow.py (pair, offline, auto-reconnect)
 assets/ (icons), tools/make_icons.py, build.py, build_windows.bat, .github/workflows/build.yml
 ```
@@ -166,7 +181,11 @@ Tests: `python tests/e2e.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offsc
 The agent sends `hello`; the controller replies `pair {pin, name}` (first time) or `auth {token, name}`.
 Commands after login: `info`, `screen_start {fps, quality, scale}`, `screen_stop`, `set_wallpaper {data}`,
 `message {text}`, `lock`, `sleep`, `restart`, `shutdown`, `mouse {action, x, y, button, dy}`,
-`key {key, mods}`, `type {text}`.
+`key {key, mods}`, `type {text}`, `audio_start {source: system|mic}`, `audio_stop {source}`,
+`voice_start`, `voice_stop`.
+
+Binary frames start with a type byte: `1` screen JPEG, `2` PC sound (44.1 kHz stereo), `4` PC microphone
+(16 kHz mono), `3` controller voice (16 kHz mono); audio is signed 16-bit PCM.
 
 ## License
 

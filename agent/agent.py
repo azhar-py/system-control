@@ -27,6 +27,7 @@ from PIL import Image
 from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
+from common.audio import FRAME_SCREEN, FRAME_VOICE, SOURCE_FRAME, AudioError, Capture, Player
 from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, VERSION, config_dir, load_json,
                              local_ip, save_json)
 
@@ -42,7 +43,8 @@ MAX_WALLPAPER_BYTES = 40 * 1024 * 1024
 
 
 class Agent:
-    def __init__(self, port: int = DEFAULT_PORT, dry_run: bool = False, allow_input: bool = True):
+    def __init__(self, port: int = DEFAULT_PORT, dry_run: bool = False, allow_input: bool = True,
+                 allow_audio: bool = True):
         self.port = port
         self.cfg_path = config_dir() / "agent.json"
         self.cfg = load_json(self.cfg_path, {})
@@ -54,6 +56,8 @@ class Agent:
             self.cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
             changed = True
         self.cfg.setdefault("tokens", [])
+        self.cfg.setdefault("allow_mic", True)
+        self.allow_audio = allow_audio
         if changed:
             save_json(self.cfg_path, self.cfg)
         self.name = socket.gethostname()
@@ -99,6 +103,74 @@ class Agent:
                 await sess["ws"].close(code=1008, reason="pairing reset")
             except Exception:
                 pass
+
+    # ---------------------------------------------------------------- audio
+    def set_allow_mic(self, allowed: bool) -> None:
+        self.cfg["allow_mic"] = bool(allowed)
+        self.save_cfg()
+        if not allowed:  # cut off anyone currently listening
+            for sess in list(self.sessions.values()):
+                cap = sess["audio"].pop("mic", None)
+                if cap:
+                    cap.stop()
+        self.emit("Microphone listening is " + ("allowed" if allowed else "turned off"))
+
+    def _audio_sender(self, ws, frame_type: int):
+        """Callback for a capture thread: send a chunk to the controller, dropping it if the network is behind."""
+        pending = [0]
+        prefix = bytes([frame_type])
+
+        def done(_):
+            pending[0] -= 1
+
+        def send(chunk: bytes):
+            if pending[0] > 8 or self.loop is None:
+                return
+            pending[0] += 1
+            asyncio.run_coroutine_threadsafe(ws.send(prefix + chunk), self.loop).add_done_callback(done)
+        return send
+
+    async def _audio_start(self, ws, source: str, sess: dict) -> str:
+        if not self.allow_audio:
+            raise ValueError("audio is disabled on this PC (--no-audio)")
+        if source not in SOURCE_FRAME:
+            raise ValueError("unknown audio source")
+        if source == "mic" and not self.cfg.get("allow_mic", True):
+            raise ValueError("listening to the microphone is turned off on this PC")
+        old = sess["audio"].pop(source, None)
+        if old:
+            old.stop()
+        cap = Capture(source, self._audio_sender(ws, SOURCE_FRAME[source]))
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, cap.open)
+        except AudioError as e:
+            raise ValueError(f"cannot open the {'sound' if source == 'system' else 'microphone'}: {e}")
+        sess["audio"][source] = cap
+        what = "sound (e.g. YouTube)" if source == "system" else "microphone"
+        self.emit(f"{sess['name']} is listening to this PC's {what}", notify=True)
+        return f"listening to PC {what}"
+
+    async def _voice_start(self, sess: dict) -> str:
+        if not self.allow_audio:
+            raise ValueError("audio is disabled on this PC (--no-audio)")
+        if sess["voice"]:
+            sess["voice"].stop()
+        player = Player(FRAME_VOICE)
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, player.open)
+        except AudioError as e:
+            raise ValueError(f"cannot play on this PC's speakers: {e}")
+        sess["voice"] = player
+        self.emit(f"{sess['name']} is speaking to this PC", notify=True)
+        return "voice channel open"
+
+    def _stop_audio(self, sess: dict) -> None:
+        for cap in sess["audio"].values():
+            cap.stop()
+        sess["audio"].clear()
+        if sess["voice"]:
+            sess["voice"].stop()
+            sess["voice"] = None
 
     # ---------------------------------------------------------------- info
     @property
@@ -169,6 +241,8 @@ class Agent:
             await ws.send(json.dumps({"type": "hello", **self.info()}))
             async for raw in ws:
                 if isinstance(raw, bytes):
+                    if sess and sess["voice"] and raw[:1] == bytes([FRAME_VOICE]):
+                        sess["voice"].feed(raw[1:])  # controller's voice -> this PC's speakers
                     continue
                 try:
                     data = json.loads(raw)
@@ -179,7 +253,7 @@ class Agent:
                 if sess is None:
                     name = await self._authenticate(ws, ip, data)
                     if name is not None:
-                        sess = {"ws": ws, "ip": ip, "name": name, "input": False}
+                        sess = {"ws": ws, "ip": ip, "name": name, "input": False, "audio": {}, "voice": None}
                         self.sessions[id(ws)] = sess
                         self.emit(f"Controller connected: {name} ({ip})", notify=True)
                         self._publish_sessions()
@@ -191,13 +265,14 @@ class Agent:
             if stream_task:
                 stream_task.cancel()
             if sess:
+                self._stop_audio(sess)
                 self.sessions.pop(id(ws), None)
                 self.emit(f"Controller disconnected: {sess['name']} ({ip})", notify=True)
                 self._publish_sessions()
             log.info("disconnected %s", ip)
 
-    async def _reply(self, ws, cmd, ok=True, detail=""):
-        await ws.send(json.dumps({"type": "result", "cmd": cmd, "ok": ok, "detail": detail}))
+    async def _reply(self, ws, cmd, ok=True, detail="", **extra):
+        await ws.send(json.dumps({"type": "result", "cmd": cmd, "ok": ok, "detail": detail, **extra}))
 
     async def _command(self, ws, data: dict, stream_task, sess: dict):
         cmd = data.get("cmd")
@@ -228,6 +303,22 @@ class Agent:
                 if not sess["input"]:
                     sess["input"] = True
                     self.emit(f"{who} is controlling this PC (mouse/keyboard)", notify=True)
+            elif cmd == "audio_start":
+                detail = await self._audio_start(ws, str(data.get("source")), sess)
+                await self._reply(ws, cmd, detail=detail)
+            elif cmd == "audio_stop":
+                cap = sess["audio"].pop(str(data.get("source")), None)
+                if cap:
+                    cap.stop()
+                    self.emit(f"{who} stopped listening")
+            elif cmd == "voice_start":
+                await self._reply(ws, cmd, detail=await self._voice_start(sess))
+            elif cmd == "voice_stop":
+                player, sess["voice"] = sess["voice"], None
+                if player:
+                    player.stop()
+                    self.emit(f"{who} stopped speaking")
+                    await self._reply(ws, cmd, detail=f"voice closed ({player.received_bytes // 1024} KB received)")
             elif cmd == "set_wallpaper":
                 await self._wallpaper(data)
                 self.emit(f"Wallpaper changed by {who}", notify=True)
@@ -249,7 +340,8 @@ class Agent:
             raise
         except Exception as e:  # report to controller instead of dropping the connection
             log.exception("command %s failed", cmd)
-            await self._reply(ws, str(cmd), ok=False, detail=str(e))
+            extra = {"source": str(data.get("source"))} if cmd == "audio_start" else {}
+            await self._reply(ws, str(cmd), ok=False, detail=str(e), **extra)
         return stream_task
 
     async def _stream(self, ws, fps, quality, scale):
@@ -259,7 +351,7 @@ class Agent:
             while True:
                 t0 = time.monotonic()
                 frame = await loop.run_in_executor(self.capture_pool, capture_jpeg, quality, scale)
-                await ws.send(frame)
+                await ws.send(bytes([FRAME_SCREEN]) + frame)
                 await asyncio.sleep(max(0.0, interval - (time.monotonic() - t0)))
         except asyncio.CancelledError:
             raise
@@ -330,7 +422,7 @@ def _setup_logging():
 def _selftest() -> int:
     """Used by CI on the built .exe: checks every dependency was bundled and the window can open."""
     lines, ok = [], True
-    for mod in ("websockets", "zeroconf", "mss", "PIL", "pynput.mouse", "pynput.keyboard", "pystray", "tkinter"):
+    for mod in ("websockets", "zeroconf", "mss", "PIL", "pynput.mouse", "pynput.keyboard", "pystray", "tkinter", "numpy", "soundcard"):
         try:
             __import__(mod)
             lines.append(f"ok   {mod}")
@@ -360,6 +452,7 @@ def main():
     p.add_argument("--background", action="store_true", help="start hidden in the system tray")
     p.add_argument("--no-gui", action="store_true", help="headless: no window, no tray")
     p.add_argument("--no-input", action="store_true", help="refuse remote mouse/keyboard control")
+    p.add_argument("--no-audio", action="store_true", help="refuse listening to sound/microphone and playing voice")
     p.add_argument("--install-startup", action="store_true", help="run the agent at Windows login")
     p.add_argument("--remove-startup", action="store_true")
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
@@ -380,7 +473,7 @@ def main():
         except Exception:
             pass
 
-    agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input)
+    agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input, allow_audio=not args.no_audio)
     print(f"\n  SystemControl Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n", flush=True)
 
     ui = None

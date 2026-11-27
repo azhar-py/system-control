@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QH
 from websockets.sync.client import connect
 from zeroconf import IPVersion, ServiceBrowser, ServiceStateChange, Zeroconf
 
+from common.audio import (FRAME_SCREEN, FRAME_VOICE, SOURCE_FRAME, AudioError, Capture, Player)
 from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, config_dir, load_json, resource_path,
                              save_json)
 
@@ -80,6 +81,7 @@ class Connection(QThread):
         self._lock = threading.Lock()
         self._latest = None
         self._pending = False
+        self.on_audio = None  # callable(frame_type, pcm) run on this thread
 
     def run(self):
         try:
@@ -88,12 +90,15 @@ class Connection(QThread):
             self.ws = connect(f"ws://{self.host}:{self.port}", max_size=MAX_MESSAGE, open_timeout=3,
                               ping_interval=4, ping_timeout=6, proxy=None, legacy=True)
             for msg in self.ws:
-                if isinstance(msg, bytes):  # screen frame: keep only the newest, never queue up
-                    with self._lock:
-                        self._latest = msg
-                        was_pending, self._pending = self._pending, True
-                    if not was_pending:
-                        self.frame_ready.emit()
+                if isinstance(msg, bytes):
+                    if msg[:1] == bytes([FRAME_SCREEN]):  # screen frame: keep only the newest, never queue up
+                        with self._lock:
+                            self._latest = msg[1:]
+                            was_pending, self._pending = self._pending, True
+                        if not was_pending:
+                            self.frame_ready.emit()
+                    elif msg and self.on_audio:
+                        self.on_audio(msg[0], msg[1:])
                 else:
                     self.message.emit(json.loads(msg))
             self.closed.emit("")
@@ -112,6 +117,13 @@ class Connection(QThread):
         except Exception:
             return False
 
+    def send_binary(self, data: bytes) -> bool:
+        try:
+            self.ws.send(data)
+            return True
+        except Exception:
+            return False
+
     def close(self):
         if self.ws:
             try:
@@ -126,6 +138,7 @@ class Device(QObject):
     state_changed = pyqtSignal(str, str)  # old, new
     info_changed = pyqtSignal()
     result = pyqtSignal(str, bool, str)  # command, ok, detail
+    audio_failed = pyqtSignal(str)  # "system" | "mic" | "voice": the agent refused or could not start it
     frame_ready = pyqtSignal()
 
     def __init__(self, main, data: dict):
@@ -140,6 +153,8 @@ class Device(QObject):
         self.conn: Connection | None = None
         self._live: set = set()  # threads still running; referenced so Python never frees a running QThread
         self.streaming = False
+        self.players: dict[int, Player] = {}  # frame type -> player for sound coming from the PC
+        self.voice: Capture | None = None  # our microphone, being sent to the PC
 
     @property
     def key(self) -> str:
@@ -177,8 +192,70 @@ class Device(QObject):
     def close(self):
         conn, self.conn = self.conn, None
         self.streaming = False
+        self.stop_audio()
         if conn:
             conn.close()
+
+    # -- audio: hear the PC's sound/microphone, talk to the PC
+    def _route_audio(self, kind: int, pcm: bytes):  # connection thread
+        player = self.players.get(kind)
+        if player:
+            player.feed(pcm)
+
+    def audio_start(self, source: str) -> bool:
+        ft = SOURCE_FRAME[source]
+        if not self.conn or self.state != ONLINE:
+            return False
+        player = Player(ft)
+        try:
+            player.open()
+        except AudioError as e:
+            self.result.emit("audio", False, f"cannot play sound on this PC: {e}")
+            return False
+        old = self.players.pop(ft, None)
+        if old:
+            old.stop()
+        self.players[ft] = player
+        self.conn.on_audio = self._route_audio
+        return self.send({"cmd": "audio_start", "source": source})
+
+    def audio_stop(self, source: str):
+        player = self.players.pop(SOURCE_FRAME[source], None)
+        if player:
+            player.stop()
+        self.send({"cmd": "audio_stop", "source": source})
+
+    def talk_start(self) -> bool:
+        if not self.conn or self.state != ONLINE:
+            return False
+        conn = self.conn
+        cap = Capture("mic", lambda pcm: conn.send_binary(bytes([FRAME_VOICE]) + pcm))
+        try:
+            cap.open()
+        except AudioError as e:
+            self.result.emit("voice", False, f"cannot use your microphone: {e}")
+            return False
+        self.voice = cap
+        return self.send({"cmd": "voice_start"})
+
+    def talk_stop(self):
+        cap, self.voice = self.voice, None
+        if cap:
+            cap.stop()
+        self.send({"cmd": "voice_stop"})
+
+    def stop_audio(self, send: bool = False):
+        """Stop everything locally (and, with send=True, tell the PC to stop too)."""
+        for ft, player in list(self.players.items()):
+            player.stop()
+            if send:
+                self.send({"cmd": "audio_stop", "source": "system" if ft == SOURCE_FRAME["system"] else "mic"})
+        self.players.clear()
+        if self.voice:
+            self.voice.stop()
+            self.voice = None
+            if send:
+                self.send({"cmd": "voice_stop"})
 
     def wait_threads(self, ms: int = 4000):
         for c in list(self._live):
@@ -199,6 +276,7 @@ class Device(QObject):
             return
         self.conn = None
         self.streaming = False
+        self.stop_audio()
         self._set_state(OFFLINE)
 
     def _on_message(self, conn, m: dict):
@@ -231,7 +309,17 @@ class Device(QObject):
         elif t == "result":
             if m.get("ok") and m.get("cmd") in POWER_NOTE:
                 self.note = POWER_NOTE[m["cmd"]]
-            self.result.emit(m.get("cmd", ""), bool(m.get("ok")), m.get("detail", ""))
+            cmd, ok = m.get("cmd", ""), bool(m.get("ok"))
+            if not ok and cmd in ("audio_start", "voice_start"):
+                src = m.get("source") if cmd == "audio_start" else "voice"
+                if src in ("system", "mic"):
+                    player = self.players.pop(SOURCE_FRAME[src], None)
+                    player and player.stop()
+                elif src == "voice" and self.voice:
+                    self.voice.stop()
+                    self.voice = None
+                self.audio_failed.emit(src or "")
+            self.result.emit(cmd, ok, m.get("detail", ""))
 
 
 # ------------------------------------------------------------------ remote screen widget
@@ -355,6 +443,14 @@ class DevicePanel(QWidget):
         self.quality.currentTextChanged.connect(lambda _: self.btn_view.isChecked() and self.start_view())
         self.chk_remote = QCheckBox("Remote control (mouse + keyboard)")
         self.chk_remote.toggled.connect(self.toggle_remote)
+        self.btn_snd = QPushButton("🔊 Hear PC sound")
+        self.btn_mic = QPushButton("🎤 Hear PC microphone")
+        self.btn_talk = QPushButton("🗣 Talk to PC")
+        for b in (self.btn_snd, self.btn_mic, self.btn_talk):
+            b.setCheckable(True)
+        self.btn_snd.toggled.connect(lambda on: self.toggle_audio("system", on))
+        self.btn_mic.toggled.connect(lambda on: self.toggle_audio("mic", on))
+        self.btn_talk.toggled.connect(self.toggle_talk)
         b_wall = QPushButton("Change wallpaper")
         b_wall.clicked.connect(self.change_wallpaper)
         b_msg = QPushButton("Send message")
@@ -367,9 +463,12 @@ class DevicePanel(QWidget):
         b_restart.clicked.connect(lambda: self.simple("restart", confirm=True))
         b_off = QPushButton("Shut down")
         b_off.clicked.connect(lambda: self.simple("shutdown", confirm=True))
-        self.controls = [self.btn_view, self.quality, self.chk_remote, b_wall, b_msg, b_lock, b_sleep, b_restart, b_off]
+        self.controls = [self.btn_view, self.quality, self.chk_remote, self.btn_snd, self.btn_mic, self.btn_talk, b_wall, b_msg, b_lock, b_sleep, b_restart, b_off]
 
-        row1, row2 = QHBoxLayout(), QHBoxLayout()
+        row1, row2, row3 = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
+        for w in (self.btn_snd, self.btn_mic, self.btn_talk):
+            row3.addWidget(w)
+        row3.addStretch()
         for w in (self.btn_view, self.quality, self.chk_remote):
             row1.addWidget(w)
         row1.addStretch()
@@ -381,6 +480,7 @@ class DevicePanel(QWidget):
         lay.addWidget(self.state)
         lay.addWidget(self.btn_pair)
         lay.addLayout(row1)
+        lay.addLayout(row3)
         lay.addLayout(row2)
         lay.addWidget(self.screen, 1)
         self.refresh()
@@ -391,8 +491,10 @@ class DevicePanel(QWidget):
             if self.dev.streaming:
                 self.dev.send({"cmd": "screen_stop"})
                 self.dev.streaming = False
+            self.dev.stop_audio(send=True)
             for sig, slot in ((self.dev.state_changed, self.on_state), (self.dev.info_changed, self.refresh),
-                              (self.dev.result, self.on_result), (self.dev.frame_ready, self.on_frame)):
+                              (self.dev.result, self.on_result), (self.dev.frame_ready, self.on_frame),
+                             (self.dev.audio_failed, self.on_audio_failed)):
                 try:
                     sig.disconnect(slot)
                 except TypeError:
@@ -404,6 +506,7 @@ class DevicePanel(QWidget):
             dev.info_changed.connect(self.refresh)
             dev.result.connect(self.on_result)
             dev.frame_ready.connect(self.on_frame)
+            dev.audio_failed.connect(self.on_audio_failed)
         self.refresh()
 
     def reset_view(self):
@@ -412,6 +515,10 @@ class DevicePanel(QWidget):
         self.btn_view.setChecked(False)
         self.btn_view.setText("Start screen view")
         self.btn_view.blockSignals(False)
+        for b in (self.btn_snd, self.btn_mic, self.btn_talk):
+            b.blockSignals(True)
+            b.setChecked(False)
+            b.blockSignals(False)
         self.screen.clear()
 
     def on_state(self, old, new):
@@ -468,6 +575,38 @@ class DevicePanel(QWidget):
         fps, quality, scale = QUALITY[self.quality.currentText()]
         if self.dev and self.dev.send({"cmd": "screen_start", "fps": fps, "quality": quality, "scale": scale}):
             self.dev.streaming = True
+
+    def _uncheck(self, btn):
+        btn.blockSignals(True)
+        btn.setChecked(False)
+        btn.blockSignals(False)
+
+    def toggle_audio(self, source: str, on: bool):
+        btn = self.btn_snd if source == "system" else self.btn_mic
+        if not self.dev:
+            return
+        if on:
+            if not self.dev.audio_start(source):
+                self._uncheck(btn)
+            else:
+                what = "the PC's sound" if source == "system" else "the PC's microphone"
+                self.main.statusBar().showMessage(f"Listening to {what}...", 5000)
+        else:
+            self.dev.audio_stop(source)
+
+    def toggle_talk(self, on: bool):
+        if not self.dev:
+            return
+        if on:
+            if not self.dev.talk_start():
+                self._uncheck(self.btn_talk)
+            else:
+                self.main.statusBar().showMessage("Your voice is going to the PC's speakers", 5000)
+        else:
+            self.dev.talk_stop()
+
+    def on_audio_failed(self, which: str):
+        self._uncheck({"system": self.btn_snd, "mic": self.btn_mic, "voice": self.btn_talk}.get(which, self.btn_snd))
 
     def toggle_remote(self, on: bool):
         self.screen.set_remote(on)
@@ -689,6 +828,8 @@ class MainWindow(QMainWindow):
 
 def selftest() -> int:
     """Used by CI on the built .exe: build the main window without showing it."""
+    import numpy  # noqa: F401  (bundled for audio)
+    import soundcard  # noqa: F401
     app = QApplication(sys.argv)
     win = MainWindow()
     app.processEvents()

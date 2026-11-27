@@ -5,3 +5,5 @@ Pillow>=10
 PyQt6>=6.6
 pynput>=1.7
 pystray>=0.19
+soundcard>=0.4.4
+numpy>=1.26

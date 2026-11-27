@@ -117,9 +117,12 @@ class AgentUI:
         self.log.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
+        self.mic = tk.BooleanVar(value=self.agent.cfg.get("allow_mic", True))
+        ttk.Checkbutton(r, text="Allow others to listen to this PC's microphone", variable=self.mic,
+                        command=lambda: self.agent.set_allow_mic(self.mic.get())).pack(anchor="w", pady=(10, 0), **pad)
         self.auto = tk.BooleanVar(value=is_autostart())
         chk = ttk.Checkbutton(r, text="Start with Windows (runs in the tray)", variable=self.auto, command=self.toggle_auto)
-        chk.pack(anchor="w", pady=(10, 0), **pad)
+        chk.pack(anchor="w", pady=(4, 0), **pad)
         if not IS_WINDOWS:
             chk.state(["disabled"])
         row = ttk.Frame(r)

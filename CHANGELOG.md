@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.3.0: Sound and voice
+- **Hear PC sound**: what the managed PC plays (YouTube, music, calls) plays on your PC. It records the
+  speakers' output, so no extra hardware or cable is needed.
+- **Hear PC microphone**: the managed PC's microphone plays on your PC.
+- **Talk to PC**: your microphone is sent and plays on the managed PC's speakers.
+- The agent shows a Windows notification when anyone listens or speaks, and logs it in its activity list.
+- Agent window checkbox **Allow others to listen to this PC's microphone**, and a `--no-audio` flag to
+  refuse all audio.
+- Buttons are disabled when the PC is offline, audio stops when you switch PCs or the PC goes offline, and
+  a clear message appears if a sound card or microphone is missing.
+- Protocol: binary frames now start with a type byte (screen frames included), so the controller and agent
+  must both be v0.3.0 or newer.
+- New dependencies: `soundcard`, `numpy` (bundled in the .exe files).
+
 ## v0.2.1: New file names and icons
 - Programs are now named **`agent.exe`** (managed PC) and **`control.exe`** (your PC).
 - Both have their own **icon**: blue monitor for the agent, teal monitor with a pointer for the controller.

@@ -4,7 +4,7 @@ from PIL import Image
 from websockets.sync.client import connect
 
 port = 18765
-env = dict(os.environ, APPDATA=tempfile.mkdtemp())
+env = dict(os.environ, APPDATA=tempfile.mkdtemp(), SYSTEMCONTROL_FAKE_AUDIO="1")
 agent = subprocess.Popen([sys.executable, "-u", "run_agent.py", "--dry-run", "--no-gui", "--port", str(port)],
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 try:
@@ -50,10 +50,35 @@ try:
     ws2.send(json.dumps({"cmd": "info"})); assert recv(ws2)["type"] == "info"  # connection still healthy
     print("input commands ok (dry-run)")
 
+    # ---- audio (fake sine-wave backend)
+    for source, ftype, size in (("system", 2, 4096), ("mic", 4, 1280)):
+        ws2.send(json.dumps({"cmd": "audio_start", "source": source}))
+        got, deadline = [], time.time() + 8
+        ok = None
+        while time.time() < deadline and (ok is None or len(got) < 5):
+            m = ws2.recv(timeout=5)
+            if isinstance(m, bytes):
+                assert m[0] == ftype and len(m) == size + 1, (m[0], len(m)); got.append(m)
+            else:
+                ok = json.loads(m); assert ok["ok"], ok
+        assert len(got) >= 5, "no audio frames"
+        ws2.send(json.dumps({"cmd": "audio_stop", "source": source}))
+        time.sleep(0.4)
+        while True:  # drain frames still in flight
+            try: ws2.recv(timeout=0.5)
+            except TimeoutError: break
+        print(f"audio '{source}' ok ({len(got)} frames of {size} bytes)")
+    ws2.send(json.dumps({"cmd": "audio_start", "source": "bogus"})); r = recv(ws2); assert not r["ok"] and r["source"] == "bogus"
+    ws2.send(json.dumps({"cmd": "voice_start"})); r = recv(ws2); assert r["ok"], r
+    for _ in range(10): ws2.send(bytes([3]) + b"\x00" * 1280)
+    time.sleep(0.5)
+    ws2.send(json.dumps({"cmd": "voice_stop"})); r = recv(ws2); assert r["ok"] and "KB" in r["detail"], r
+    print("voice to PC ok:", r["detail"])
+
     ws2.send(json.dumps({"cmd": "screen_start", "fps": 5, "scale": 0.3}))
     msg = ws2.recv(timeout=8)
     if isinstance(msg, bytes):
-        Image.open(io.BytesIO(msg)).verify(); print("screen frame ok", len(msg), "bytes")
+        assert msg[0] == 1; Image.open(io.BytesIO(msg[1:])).verify(); print("screen frame ok", len(msg), "bytes")
     else:
         print("screen not available here:", msg)
     print("ALL PASSED")
