@@ -92,3 +92,18 @@ def set_autostart(enable: bool, extra_args: str = "--background") -> None:
                 pass
     finally:
         winreg.CloseKey(key)
+
+
+def is_autostart() -> bool:
+    if not IS_WINDOWS:
+        return False
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
+        try:
+            winreg.QueryValueEx(key, "SystemControlAgent")
+            return True
+        finally:
+            winreg.CloseKey(key)
+    except OSError:
+        return False

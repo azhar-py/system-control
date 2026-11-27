@@ -1,0 +1,70 @@
+name: Build Windows programs
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "LICENSE"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to publish the release
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: pip install -r requirements.txt
+      - run: xvfb-run -a python tests/e2e.py
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pyinstaller
+      - run: python build.py
+
+      - name: Self-test the built programs
+        shell: pwsh
+        run: |
+          $agent = Start-Process dist\SystemControlAgent.exe -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content "$env:APPDATA\SystemControl\selftest.txt"
+          if ($agent.ExitCode -ne 0) { throw "Agent self-test failed" }
+          $ctl = Start-Process dist\SystemControlController.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($ctl.ExitCode -ne 0) { throw "Controller self-test failed" }
+          Get-Item dist\*.exe | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SystemControl-windows
+          path: dist/*.exe
+
+      - name: Publish release (download links)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            TITLE="SystemControl $TAG"
+            gh release create "$TAG" dist/SystemControlAgent.exe dist/SystemControlController.exe \
+              --title "$TITLE" --notes "Windows programs built from tag $TAG."
+          else
+            TAG=latest
+            gh release delete "$TAG" --cleanup-tag --yes || true
+            gh release create "$TAG" dist/SystemControlAgent.exe dist/SystemControlController.exe \
+              --target "$GITHUB_SHA" --title "SystemControl (latest build)" \
+              --notes "Automatic build of the newest code (commit ${GITHUB_SHA::7}).
+          - **SystemControlAgent.exe**: run on each PC you want to manage.
+          - **SystemControlController.exe**: run on your own PC."
+          fi

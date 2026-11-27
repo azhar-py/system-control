@@ -1,17 +1,19 @@
-"""SystemControl Controller: lists agents on the LAN and controls them."""
+"""SystemControl Controller: keeps a list of your PCs, shows who is online/offline,
+reconnects automatically, and lets you control the selected one."""
 import base64
 import json
+import socket
 import sys
 import threading
 import time
 
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QPixmap
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                             QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSizePolicy,
-                             QSplitter, QVBoxLayout, QWidget)
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
+                             QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 from websockets.sync.client import connect
-from zeroconf import IPVersion, ServiceBrowser, Zeroconf
+from zeroconf import IPVersion, ServiceBrowser, ServiceStateChange, Zeroconf
 
 from common.protocol import DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, config_dir, load_json, save_json
 
@@ -20,46 +22,51 @@ QUALITY = {  # label -> (fps, jpeg quality, scale)
     "Medium": (8, 55, 0.5),
     "High": (10, 75, 0.8),
 }
+OFFLINE, UNPAIRED, ONLINE = "offline", "unpaired", "online"
+STATE_COLOR = {OFFLINE: "#9ca3af", UNPAIRED: "#f59e0b", ONLINE: "#22c55e"}
+POWER_NOTE = {"shutdown": "Shut down", "restart": "Restarting...", "sleep": "Asleep"}
+RETRY_MS = 4000  # how often offline devices are retried
+
+
+def dot_icon(color: str) -> QIcon:
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor(color))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(2, 2, 12, 12)
+    p.end()
+    return QIcon(pm)
 
 
 # ------------------------------------------------------------------ discovery
 class Discovery(QObject):
     found = pyqtSignal(dict)
-    lost = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
         self.zc = Zeroconf(ip_version=IPVersion.V4Only)
-        self.names: dict[str, str] = {}  # mdns name -> "host:port"
         self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, handlers=[self._on_change])
 
     def _on_change(self, zeroconf, service_type, name, state_change):
-        from zeroconf import ServiceStateChange
-        if state_change is ServiceStateChange.Removed:
-            key = self.names.pop(name, None)
-            if key:
-                self.lost.emit(key)
-            return
-        threading.Thread(target=self._resolve, args=(name,), daemon=True).start()
+        if state_change is not ServiceStateChange.Removed:
+            threading.Thread(target=self._resolve, args=(name,), daemon=True).start()
 
     def _resolve(self, name):
         info = self.zc.get_service_info(SERVICE_TYPE, name, timeout=3000)
-        if not info:
-            return
-        addrs = info.parsed_addresses()
+        addrs = info.parsed_addresses() if info else []
         if not addrs:
             return
         props = {k.decode(): (v or b"").decode() for k, v in info.properties.items()}
-        key = f"{addrs[0]}:{info.port}"
-        self.names[name] = key
-        self.found.emit({"key": key, "host": addrs[0], "port": info.port, "name": props.get("name", name),
-                         "os": props.get("os", ""), "id": props.get("id", "")})
+        self.found.emit({"id": props.get("id", ""), "host": addrs[0], "port": info.port,
+                         "name": props.get("name", name), "os": props.get("os", "")})
 
     def close(self):
         self.zc.close()
 
 
-# ------------------------------------------------------------------ connection
+# ------------------------------------------------------------------ connection (one thread per device)
 class Connection(QThread):
     message = pyqtSignal(dict)
     frame_ready = pyqtSignal()
@@ -75,9 +82,10 @@ class Connection(QThread):
 
     def run(self):
         try:
-            # proxy=None: LAN traffic must never go through a system proxy
-            self.ws = connect(f"ws://{self.host}:{self.port}", max_size=MAX_MESSAGE, open_timeout=5,
-                              proxy=None, legacy=True)
+            # proxy=None: LAN traffic must never go through a system proxy.
+            # Short ping interval so a PC that loses power is noticed within seconds.
+            self.ws = connect(f"ws://{self.host}:{self.port}", max_size=MAX_MESSAGE, open_timeout=3,
+                              ping_interval=4, ping_timeout=6, proxy=None, legacy=True)
             for msg in self.ws:
                 if isinstance(msg, bytes):  # screen frame: keep only the newest, never queue up
                     with self._lock:
@@ -112,7 +120,120 @@ class Connection(QThread):
         self.wait(1500)
 
 
-# ------------------------------------------------------------------ UI
+# ------------------------------------------------------------------ one managed PC
+class Device(QObject):
+    state_changed = pyqtSignal(str, str)  # old, new
+    info_changed = pyqtSignal()
+    result = pyqtSignal(str, bool, str)  # command, ok, detail
+    frame_ready = pyqtSignal()
+
+    def __init__(self, main, data: dict):
+        super().__init__()
+        self.main = main
+        self.id = data.get("id", "")
+        self.name = data.get("name") or data["host"]
+        self.host, self.port = data["host"], int(data.get("port", DEFAULT_PORT))
+        self.os = data.get("os", "")
+        self.state = OFFLINE
+        self.note = ""  # e.g. "Shut down" after a power command
+        self.conn: Connection | None = None
+        self._live: set = set()  # threads still running; referenced so Python never frees a running QThread
+        self.streaming = False
+
+    @property
+    def key(self) -> str:
+        return self.id or f"{self.host}:{self.port}"
+
+    def data(self) -> dict:
+        return {"id": self.id, "name": self.name, "host": self.host, "port": self.port, "os": self.os}
+
+    def status_text(self) -> str:
+        if self.state == ONLINE:
+            return "Connected"
+        if self.state == UNPAIRED:
+            return "Not paired - click to pair"
+        return self.note or "Offline"
+
+    def _set_state(self, new: str):
+        old, self.state = self.state, new
+        if new == ONLINE:
+            self.note = ""
+        if old != new:
+            self.state_changed.emit(old, new)
+
+    # -- connection lifecycle
+    def connect_now(self):
+        if self.conn is not None:
+            return
+        c = self.conn = Connection(self.host, self.port)
+        self._live.add(c)
+        c.finished.connect(lambda c=c: self._live.discard(c))
+        c.message.connect(lambda m, c=c: self._on_message(c, m))
+        c.frame_ready.connect(lambda c=c: c is self.conn and self.frame_ready.emit())
+        c.closed.connect(lambda err, c=c: self._on_closed(c))
+        c.start()
+
+    def close(self):
+        conn, self.conn = self.conn, None
+        self.streaming = False
+        if conn:
+            conn.close()
+
+    def wait_threads(self, ms: int = 4000):
+        for c in list(self._live):
+            c.wait(ms)
+
+    def send(self, obj: dict) -> bool:
+        return bool(self.conn) and self.state == ONLINE and self.conn.send(obj)
+
+    def take_frame(self):
+        return self.conn.take_frame() if self.conn else None
+
+    def pair(self, pin: str):
+        if self.conn:
+            self.conn.send({"cmd": "pair", "pin": pin.strip(), "name": socket.gethostname()})
+
+    def _on_closed(self, conn):
+        if conn is not self.conn:
+            return
+        self.conn = None
+        self.streaming = False
+        self._set_state(OFFLINE)
+
+    def _on_message(self, conn, m: dict):
+        if conn is not self.conn:
+            return
+        t = m.get("type")
+        if t == "hello":
+            self.id, self.os = m.get("id", self.id), m.get("os", self.os)
+            self.name = m.get("name", self.name)
+            self.main.device_identified(self)
+            self.info_changed.emit()
+            token = self.main.tokens.get(self.id)
+            if token:
+                conn.send({"cmd": "auth", "token": token, "name": socket.gethostname()})
+            else:
+                self._set_state(UNPAIRED)
+        elif t in ("auth_ok", "paired"):
+            if t == "paired":
+                self.main.tokens[self.id] = m["token"]
+                self.main.persist()
+            self._set_state(ONLINE)
+        elif t == "auth_failed":
+            reason = m.get("reason", "")
+            if reason == "Not paired":  # stored token no longer valid (agent pairing was reset)
+                self.main.tokens.pop(self.id, None)
+                self.main.persist()
+            else:
+                self.result.emit("pair", False, reason)
+            self._set_state(UNPAIRED)
+        elif t == "result":
+            if m.get("ok") and m.get("cmd") in POWER_NOTE:
+                self.note = POWER_NOTE[m["cmd"]]
+            self.result.emit(m.get("cmd", ""), bool(m.get("ok")), m.get("detail", ""))
+
+
+# ------------------------------------------------------------------ remote screen widget
 QT_SPECIAL = {
     Qt.Key.Key_Return: "enter", Qt.Key.Key_Enter: "enter", Qt.Key.Key_Backspace: "backspace",
     Qt.Key.Key_Tab: "tab", Qt.Key.Key_Escape: "esc", Qt.Key.Key_Space: "space", Qt.Key.Key_Delete: "delete",
@@ -203,22 +324,22 @@ class ScreenLabel(QLabel):
         e.accept()
 
 
+# ------------------------------------------------------------------ right-hand panel
 class DevicePanel(QWidget):
     """Controls for the currently selected device."""
 
     def __init__(self, main):
         super().__init__()
         self.main = main
-        self.conn: Connection | None = None
-        self.device: dict | None = None
-        self.agent_id = ""
-        self.authed = False
+        self.dev: Device | None = None
 
         self.title = QLabel("Select a device")
         self.title.setStyleSheet("font-size: 18px; font-weight: bold;")
         self.state = QLabel("")
+        self.btn_pair = QPushButton("Pair with PIN...")
+        self.btn_pair.clicked.connect(lambda _=False: self.pair())
         self.screen = ScreenLabel()
-        self.screen.command.connect(lambda c: self.conn and self.authed and self.conn.send(c))
+        self.screen.command.connect(lambda c: self.dev and self.dev.send(c))
         self.screen.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.screen.setStyleSheet("background:#111; color:#888; border-radius:6px;")
         self.screen.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -255,122 +376,116 @@ class DevicePanel(QWidget):
             row2.addWidget(w)
         row2.addStretch()
         lay = QVBoxLayout(self)
-        for w in (self.title, self.state):
-            lay.addWidget(w)
+        lay.addWidget(self.title)
+        lay.addWidget(self.state)
+        lay.addWidget(self.btn_pair)
         lay.addLayout(row1)
         lay.addLayout(row2)
         lay.addWidget(self.screen, 1)
-        self.set_enabled(False)
+        self.refresh()
 
-    def set_enabled(self, on: bool):
-        for w in self.controls:
-            w.setEnabled(on)
+    # -- binding to a device
+    def bind(self, dev: "Device | None"):
+        if self.dev:
+            if self.dev.streaming:
+                self.dev.send({"cmd": "screen_stop"})
+                self.dev.streaming = False
+            for sig, slot in ((self.dev.state_changed, self.on_state), (self.dev.info_changed, self.refresh),
+                              (self.dev.result, self.on_result), (self.dev.frame_ready, self.on_frame)):
+                try:
+                    sig.disconnect(slot)
+                except TypeError:
+                    pass
+        self.dev = dev
+        self.reset_view()
+        if dev:
+            dev.state_changed.connect(self.on_state)
+            dev.info_changed.connect(self.refresh)
+            dev.result.connect(self.on_result)
+            dev.frame_ready.connect(self.on_frame)
+        self.refresh()
 
-    # -- connection lifecycle
-    def open(self, device: dict):
-        self.disconnect_device()
-        self.device = device
-        self.title.setText(device["name"])
-        self.state.setText(f"{device['host']}  •  {device.get('os', '')}  •  connecting...")
-        self.conn = Connection(device["host"], device["port"])
-        self.conn.message.connect(self.on_message)
-        self.conn.frame_ready.connect(self.on_frame)
-        self.conn.closed.connect(self.on_closed)
-        self.conn.start()
-
-    def disconnect_device(self):
-        if self.conn:
-            conn, self.conn = self.conn, None
-            for s in (conn.message, conn.frame_ready, conn.closed):
-                s.disconnect()
-            conn.close()
-        self.authed = False
+    def reset_view(self):
         self.chk_remote.setChecked(False)
         self.btn_view.blockSignals(True)
         self.btn_view.setChecked(False)
         self.btn_view.setText("Start screen view")
         self.btn_view.blockSignals(False)
         self.screen.clear()
-        self.screen.setText("Screen view will appear here")
-        self.set_enabled(False)
 
-    def on_closed(self, err):
-        self.authed = False
-        self.set_enabled(False)
-        self.state.setText("Disconnected" + (f": {err}" if err else ""))
+    def on_state(self, old, new):
+        if new != ONLINE:
+            self.reset_view()
+        self.refresh()
 
-    # -- protocol
-    def on_message(self, m: dict):
-        t = m.get("type")
-        if t == "hello":
-            self.agent_id = m.get("id", "")
-            token = self.main.tokens.get(self.agent_id)
-            if token:
-                self.conn.send({"cmd": "auth", "token": token})
-            else:
-                self.ask_pin()
-        elif t in ("auth_ok", "paired"):
-            if t == "paired":
-                self.main.tokens[self.agent_id] = m["token"]
-                self.main.save_tokens()
-            self.authed = True
-            self.state.setText(f"{self.device['host']}  •  {m['info'].get('os', '')}  •  connected")
-            self.set_enabled(True)
-        elif t == "auth_failed":
-            reason = m.get("reason", "")
-            if reason == "Not paired":  # stored token no longer valid (agent reset)
-                self.main.tokens.pop(self.agent_id, None)
-                self.main.save_tokens()
-                self.ask_pin()
-            else:
-                self.state.setText(f"Authentication failed: {reason}")
-                if "PIN" in reason:
-                    self.ask_pin("Wrong PIN, try again:")
-        elif t == "result":
-            self.main.statusBar().showMessage(
-                f"{m.get('cmd')}: {m.get('detail')}" if m.get("ok") else f"{m.get('cmd')} failed: {m.get('detail')}", 8000)
-            if not m.get("ok") and m.get("cmd") == "screen_start":
-                self.btn_view.setChecked(False)
-
-    def ask_pin(self, prompt="Enter the PIN shown on the remote PC:"):
-        pin, ok = QInputDialog.getText(self, "Pair with " + self.device["name"], prompt, QLineEdit.EchoMode.Normal)
-        if ok and pin.strip():
-            self.conn.send({"cmd": "pair", "pin": pin.strip(), "name": "controller"})
+    def refresh(self):
+        d = self.dev
+        self.btn_pair.setVisible(bool(d) and d.state == UNPAIRED)
+        for w in self.controls:
+            w.setEnabled(bool(d) and d.state == ONLINE)
+        if not d:
+            self.title.setText("Select a device")
+            self.state.setText("")
+            self.screen.setText("Screen view will appear here")
+            return
+        self.title.setText(d.name)
+        self.state.setText(f"{d.host}  •  {d.os}  •  {d.status_text()}")
+        if d.state == ONLINE:
+            pm = self.screen.pixmap()
+            if pm is None or pm.isNull():
+                self.screen.setText("Screen view will appear here")
         else:
-            self.state.setText("Not paired (PIN needed). Select the device again to retry.")
+            self.screen.setText({UNPAIRED: "Enter the PIN shown on that PC to pair"}.get(d.state, f"{d.name} is {d.status_text().lower()}"))
 
     # -- commands
+    def pair(self, prompt="Enter the PIN shown on the remote PC:"):
+        if not self.dev or self.dev.state != UNPAIRED:
+            return
+        pin, ok = QInputDialog.getText(self, "Pair with " + self.dev.name, prompt, QLineEdit.EchoMode.Normal)
+        if ok and pin.strip():
+            self.dev.pair(pin)
+
+    def on_result(self, cmd, ok, detail):
+        if cmd == "pair" and not ok:
+            self.main.statusBar().showMessage(f"Pairing failed: {detail}", 8000)
+            if "PIN" in detail:
+                QTimer.singleShot(0, lambda: self.pair("Wrong PIN, try again:"))
+            return
+        self.main.statusBar().showMessage(f"{cmd}: {detail}" if ok else f"{cmd} failed: {detail}", 8000)
+        if not ok and cmd == "screen_start":
+            self.btn_view.setChecked(False)
+
     def toggle_view(self, on: bool):
         self.btn_view.setText("Stop screen view" if on else "Start screen view")
         if on:
             self.start_view()
-        else:
-            self.conn and self.conn.send({"cmd": "screen_stop"})
+        elif self.dev:
+            self.dev.send({"cmd": "screen_stop"})
+            self.dev.streaming = False
+
+    def start_view(self):
+        fps, quality, scale = QUALITY[self.quality.currentText()]
+        if self.dev and self.dev.send({"cmd": "screen_start", "fps": fps, "quality": quality, "scale": scale}):
+            self.dev.streaming = True
 
     def toggle_remote(self, on: bool):
         self.screen.set_remote(on)
         if on and not self.btn_view.isChecked():
             self.btn_view.setChecked(True)  # you need to see the screen to control it
-        self.main.statusBar().showMessage(
-            "Remote control ON: your mouse and keys now go to the remote PC" if on else "Remote control off", 6000)
-
-    def start_view(self):
-        fps, quality, scale = QUALITY[self.quality.currentText()]
-        self.conn.send({"cmd": "screen_start", "fps": fps, "quality": quality, "scale": scale})
+        if on:
+            self.main.statusBar().showMessage("Remote control ON: your mouse and keys now go to the remote PC", 6000)
 
     def on_frame(self):
-        if not self.conn:
-            return
-        data = self.conn.take_frame()
+        data = self.dev.take_frame() if self.dev else None
         pm = QPixmap()
         if data and pm.loadFromData(data):
             self.screen.setPixmap(pm.scaled(self.screen.size(), Qt.AspectRatioMode.KeepAspectRatio,
                                             Qt.TransformationMode.SmoothTransformation))
 
     def simple(self, cmd, confirm=False):
-        if confirm and QMessageBox.question(self, "Confirm", f"{cmd.title()} {self.device['name']}?") != QMessageBox.StandardButton.Yes:
+        if confirm and QMessageBox.question(self, "Confirm", f"{cmd.title()} {self.dev.name}?") != QMessageBox.StandardButton.Yes:
             return
-        self.conn.send({"cmd": cmd})
+        self.dev.send({"cmd": cmd})
 
     def change_wallpaper(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose wallpaper", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
@@ -381,66 +496,139 @@ class DevicePanel(QWidget):
         if len(raw) > 30 * 1024 * 1024:
             QMessageBox.warning(self, "Too large", "Please choose an image under 30 MB.")
             return
-        self.conn.send({"cmd": "set_wallpaper", "name": path, "data": base64.b64encode(raw).decode()})
+        self.dev.send({"cmd": "set_wallpaper", "name": path, "data": base64.b64encode(raw).decode()})
         self.main.statusBar().showMessage("Uploading wallpaper...", 5000)
 
     def send_message(self):
         text, ok = QInputDialog.getText(self, "Send message", "Message to show on the remote PC:")
         if ok and text.strip():
-            self.conn.send({"cmd": "message", "text": text.strip()})
+            self.dev.send({"cmd": "message", "text": text.strip()})
 
 
+# ------------------------------------------------------------------ main window
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SystemControl")
         self.resize(1100, 700)
-        self.tokens_path = config_dir() / "controller.json"
-        self.tokens: dict = load_json(self.tokens_path, {})
-        self.devices: dict[str, dict] = {}
+        self.store_path = config_dir() / "controller.json"
+        stored = load_json(self.store_path, {})
+        self.tokens: dict = stored.get("tokens", {}) if isinstance(stored, dict) else {}
+        self.devices: dict[str, Device] = {}
+        self.items: dict[str, QListWidgetItem] = {}
 
+        self.count = QLabel("Devices")
         self.list = QListWidget()
         self.list.currentItemChanged.connect(self.on_select)
+        self.list.itemClicked.connect(self.on_click)
         add = QPushButton("Add by IP...")
         add.clicked.connect(self.add_manual)
+        rem = QPushButton("Remove")
+        rem.clicked.connect(self.remove_selected)
         left = QWidget()
         ll = QVBoxLayout(left)
-        ll.addWidget(QLabel("Devices on your network"))
+        ll.addWidget(self.count)
         ll.addWidget(self.list, 1)
-        ll.addWidget(add)
+        row = QHBoxLayout()
+        row.addWidget(add)
+        row.addWidget(rem)
+        ll.addLayout(row)
         self.panel = DevicePanel(self)
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(self.panel)
         split.setStretchFactor(1, 1)
-        split.setSizes([260, 840])
+        split.setSizes([280, 820])
         self.setCentralWidget(split)
         self.statusBar().showMessage("Searching for devices...")
 
+        for data in (stored.get("devices", []) if isinstance(stored, dict) else []):  # remembered PCs, offline until seen
+            self.add_device(data)
+
         self.discovery = Discovery()
-        self.discovery.found.connect(self.add_device)
-        self.discovery.lost.connect(self.remove_device)
+        self.discovery.found.connect(self.on_found)
+        self.timer = QTimer(self)  # keep trying offline devices so they connect the moment they appear
+        self.timer.timeout.connect(self.retry_offline)
+        self.timer.start(RETRY_MS)
+        QTimer.singleShot(0, self.retry_offline)
 
-    def save_tokens(self):
-        save_json(self.tokens_path, self.tokens)
+    # -- persistence
+    def persist(self):
+        save_json(self.store_path, {"tokens": self.tokens, "devices": [d.data() for d in self.devices.values()]})
 
-    def add_device(self, dev: dict):
-        key = dev["key"]
-        if key in self.devices:
-            self.devices[key].update(dev)
-            return
-        self.devices[key] = dev
-        item = QListWidgetItem(f"{dev['name']}\n{dev['host']}  •  {dev.get('os', '')}")
-        item.setData(Qt.ItemDataRole.UserRole, key)
+    # -- device list management
+    def add_device(self, data: dict) -> Device:
+        dev = Device(self, data)
+        self.devices[dev.key] = dev
+        item = QListWidgetItem()
+        item.setData(Qt.ItemDataRole.UserRole, dev.key)
+        self.items[dev.key] = item
         self.list.addItem(item)
-        self.statusBar().showMessage(f"{len(self.devices)} device(s) found")
+        dev.state_changed.connect(lambda old, new, d=dev: self.on_state(d, old, new))
+        dev.info_changed.connect(lambda d=dev: self.refresh_item(d))
+        self.refresh_item(dev)
+        self.update_count()
+        return dev
 
-    def remove_device(self, key: str):
-        self.devices.pop(key, None)
-        for i in range(self.list.count()):
-            if self.list.item(i).data(Qt.ItemDataRole.UserRole) == key:
-                self.list.takeItem(i)
-                break
+    def refresh_item(self, dev: Device):
+        item = self.items.get(dev.key)
+        if item:
+            item.setText(f"{dev.name}\n{dev.host}  •  {dev.status_text()}")
+            item.setIcon(dot_icon(STATE_COLOR[dev.state]))
+
+    def update_count(self):
+        online = sum(d.state == ONLINE for d in self.devices.values())
+        self.count.setText(f"Devices on your network  ({online} online / {len(self.devices)})")
+
+    def on_state(self, dev: Device, old: str, new: str):
+        self.refresh_item(dev)
+        self.update_count()
+        if new == ONLINE:
+            self.statusBar().showMessage(f"{dev.name} is online and connected", 6000)
+        elif new == OFFLINE and old != OFFLINE:
+            self.statusBar().showMessage(f"{dev.name}: {dev.status_text().lower()}", 8000)
+        elif new == UNPAIRED:
+            self.statusBar().showMessage(f"{dev.name} found - click it and enter its PIN to pair", 8000)
+
+    def device_identified(self, dev: Device):
+        """A device told us its id: merge duplicates and re-key manually added entries."""
+        old_key = next((k for k, d in self.devices.items() if d is dev), dev.key)
+        if old_key != dev.key:
+            dup = self.devices.get(dev.key)
+            if dup is not None and dup is not dev:  # same PC was also discovered/added another way
+                self.remove_device(dup)
+            self.devices.pop(old_key, None)
+            self.devices[dev.key] = dev
+            item = self.items.pop(old_key, None)
+            if item:
+                item.setData(Qt.ItemDataRole.UserRole, dev.key)
+                self.items[dev.key] = item
+        self.persist()
+
+    def on_found(self, info: dict):
+        dev = self.devices.get(info["id"]) if info["id"] else None
+        if dev is None:  # maybe it was added by IP before we knew its id
+            dev = next((d for d in self.devices.values() if not d.id and d.host == info["host"] and d.port == info["port"]), None)
+            if dev is not None:
+                dev.id = info["id"]
+                self.device_identified(dev)
+        if dev is None:
+            dev = self.add_device(info)
+            self.persist()
+            self.statusBar().showMessage(f"Found {dev.name}", 5000)
+        else:
+            if (dev.host, dev.port) != (info["host"], info["port"]) and dev.conn is None:
+                dev.host, dev.port = info["host"], info["port"]  # PC got a new IP address
+                self.persist()
+            dev.name = info["name"] or dev.name
+            self.refresh_item(dev)
+        if dev.conn is None:
+            dev.connect_now()  # it just appeared: connect immediately
+
+    def retry_offline(self):
+        for dev in list(self.devices.values()):
+            if dev.conn is None:
+                dev.connect_now()
 
     def add_manual(self):
         text, ok = QInputDialog.getText(self, "Add device", "IP address (optionally ip:port):")
@@ -448,19 +636,70 @@ class MainWindow(QMainWindow):
             return
         host, _, port = text.strip().partition(":")
         port = int(port) if port.isdigit() else DEFAULT_PORT
-        self.add_device({"key": f"{host}:{port}", "host": host, "port": port, "name": host, "os": "manual", "id": ""})
+        key = f"{host}:{port}"
+        if key not in self.devices and not any(d.host == host and d.port == port for d in self.devices.values()):
+            dev = self.add_device({"host": host, "port": port, "name": host})
+            self.persist()
+            dev.connect_now()
+
+    def selected(self) -> "Device | None":
+        item = self.list.currentItem()
+        return self.devices.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+
+    def remove_selected(self):
+        dev = self.selected()
+        if dev and QMessageBox.question(self, "Remove", f"Remove {dev.name} from the list?") == QMessageBox.StandardButton.Yes:
+            self.remove_device(dev)
+            self.tokens.pop(dev.id, None)
+            self.persist()
+
+    def remove_device(self, dev: Device):
+        if self.panel.dev is dev:
+            self.panel.bind(None)
+        dev.close()
+        key = next((k for k, d in self.devices.items() if d is dev), None)
+        if key is not None:
+            self.devices.pop(key)
+            item = self.items.pop(key, None)
+            if item:
+                self.list.takeItem(self.list.row(item))
+        self.update_count()
 
     def on_select(self, item, _prev):
-        if item:
-            self.panel.open(self.devices[item.data(Qt.ItemDataRole.UserRole)])
+        dev = self.devices.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+        self.panel.bind(dev)
+
+    def on_click(self, item):
+        dev = self.devices.get(item.data(Qt.ItemDataRole.UserRole))
+        if dev and dev.state == UNPAIRED:  # clicking a not-yet-paired device asks for its PIN
+            self.panel.pair()
 
     def closeEvent(self, e):
-        self.panel.disconnect_device()
+        self.timer.stop()
+        self.panel.bind(None)
+        devs = list(self.devices.values())
+        for dev in devs:
+            dev.close()
+        for dev in devs:
+            dev.wait_threads()
         self.discovery.close()
         super().closeEvent(e)
 
 
+def selftest() -> int:
+    """Used by CI on the built .exe: build the main window without showing it."""
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    app.processEvents()
+    win.close()
+    (config_dir() / "controller-selftest.txt").write_text("ok", encoding="utf-8")
+    print("controller selftest ok")
+    return 0
+
+
 def main():
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()

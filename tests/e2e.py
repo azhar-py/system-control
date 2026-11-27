@@ -5,7 +5,7 @@ from websockets.sync.client import connect
 
 port = 18765
 env = dict(os.environ, APPDATA=tempfile.mkdtemp())
-agent = subprocess.Popen([sys.executable, "-u", "run_agent.py", "--dry-run", "--background", "--port", str(port)],
+agent = subprocess.Popen([sys.executable, "-u", "run_agent.py", "--dry-run", "--no-gui", "--port", str(port)],
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 try:
     pin = None

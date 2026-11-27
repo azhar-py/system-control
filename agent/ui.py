@@ -1,0 +1,204 @@
+"""Agent window + system-tray icon + Windows notifications (tkinter + pystray)."""
+import logging
+import os
+import queue
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from PIL import Image, ImageDraw
+
+from common.protocol import local_ip
+
+from .actions import IS_WINDOWS, is_autostart, set_autostart
+
+log = logging.getLogger("agent.ui")
+BLUE = (37, 99, 235, 255)
+
+
+def make_icon(size: int = 64) -> Image.Image:
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((4, 8, size - 4, size - 20), 6, fill=BLUE)
+    d.rectangle((size // 2 - 4, size - 20, size // 2 + 4, size - 10), fill=BLUE)
+    d.rectangle((size // 2 - 14, size - 10, size // 2 + 14, size - 5), fill=BLUE)
+    d.ellipse((size // 2 - 6, 18, size // 2 + 6, 30), fill=(255, 255, 255, 255))
+    return img
+
+
+class Tray:
+    """System-tray icon. Its notify() shows a native Windows notification."""
+
+    def __init__(self, ui):
+        self.icon = None
+        self.ui = ui
+
+    def start(self) -> bool:
+        try:
+            import pystray
+            menu = pystray.Menu(
+                pystray.MenuItem("Open SystemControl Agent", lambda: self.ui.post("show"), default=True),
+                pystray.MenuItem("Quit", lambda: self.ui.post("quit")),
+            )
+            self.icon = pystray.Icon("SystemControlAgent", make_icon(), "SystemControl Agent", menu)
+            self.icon.run_detached()
+            return True
+        except Exception:
+            log.exception("system tray unavailable")
+            self.icon = None
+            return False
+
+    def notify(self, title: str, text: str) -> None:
+        if self.icon:
+            self.icon.notify(text, title)
+
+    def stop(self) -> None:
+        if self.icon:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+
+
+class AgentUI:
+    def __init__(self, agent, start_hidden: bool = False):
+        self.agent = agent
+        self.cmds: queue.Queue = queue.Queue()  # tray-thread -> tk-thread requests
+        self.root = tk.Tk()
+        self.root.title("SystemControl Agent")
+        self.root.geometry("470x640")
+        self.root.minsize(420, 560)
+        self._build()
+        self.tray = Tray(self)
+        self.tray_ok = self.tray.start()
+        if self.tray_ok:
+            agent.notify_cb = self.tray.notify
+        self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        if start_hidden and self.tray_ok:
+            self.root.withdraw()
+        self.root.after(250, self.poll)
+        self.root.after(900, self._first_run)
+
+    # ------------------------------------------------------------ layout
+    def _build(self):
+        r = self.root
+        pad = {"padx": 14}
+        ttk.Label(r, text="SystemControl Agent", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(12, 0), **pad)
+        self.status = ttk.Label(r, text="", foreground="#15803d")
+        self.status.pack(anchor="w", **pad)
+        self.status.config(text=f"● Running  -  visible as '{self.agent.name}' ({local_ip()})")
+
+        ttk.Label(r, text="Pairing PIN (enter it in the Controller the first time)").pack(anchor="w", pady=(14, 0), **pad)
+        self.pin = ttk.Label(r, text=self.agent.pin, font=("Consolas", 32, "bold"))
+        self.pin.pack(anchor="w", **pad)
+        row = ttk.Frame(r)
+        row.pack(anchor="w", pady=2, **pad)
+        ttk.Button(row, text="Copy PIN", command=self.copy_pin).pack(side="left")
+        ttk.Button(row, text="Reset PIN / forget controllers", command=self.reset).pack(side="left", padx=8)
+
+        ttk.Label(r, text="Connected controllers", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(14, 2), **pad)
+        self.ctrl = tk.Listbox(r, height=4, activestyle="none")
+        self.ctrl.pack(fill="x", **pad)
+        self._set_controllers([])
+
+        ttk.Label(r, text="Activity", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(14, 2), **pad)
+        frame = ttk.Frame(r)
+        frame.pack(fill="both", expand=True, **pad)
+        self.log = tk.Listbox(frame, activestyle="none")
+        sb = ttk.Scrollbar(frame, command=self.log.yview)
+        self.log.config(yscrollcommand=sb.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.auto = tk.BooleanVar(value=is_autostart())
+        chk = ttk.Checkbutton(r, text="Start with Windows (runs in the tray)", variable=self.auto, command=self.toggle_auto)
+        chk.pack(anchor="w", pady=(10, 0), **pad)
+        if not IS_WINDOWS:
+            chk.state(["disabled"])
+        row = ttk.Frame(r)
+        row.pack(fill="x", pady=12, **pad)
+        ttk.Button(row, text="Hide to tray", command=self.hide).pack(side="left")
+        ttk.Button(row, text="Quit agent", command=self.quit).pack(side="right")
+
+    # ------------------------------------------------------------ actions
+    def post(self, cmd: str):  # thread-safe
+        self.cmds.put(cmd)
+
+    def show(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def hide(self):
+        self.root.withdraw() if self.tray_ok else self.root.iconify()
+
+    def quit(self):
+        self.tray.stop()
+        os._exit(0)
+
+    def copy_pin(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.agent.pin)
+
+    def reset(self):
+        if messagebox.askyesno("Reset pairing", "Create a new PIN and disconnect every paired controller?\n"
+                               "Controllers will need the new PIN.", parent=self.root):
+            self.agent.reset_pairing()
+
+    def toggle_auto(self):
+        try:
+            set_autostart(self.auto.get())
+            self.agent.emit("Will start with Windows" if self.auto.get() else "Will no longer start with Windows")
+        except Exception as e:
+            self.auto.set(is_autostart())
+            messagebox.showerror("Startup", str(e), parent=self.root)
+
+    def _first_run(self):
+        if not IS_WINDOWS or self.agent.cfg.get("autostart_asked"):
+            return
+        self.agent.cfg["autostart_asked"] = True
+        self.agent.save_cfg()
+        if messagebox.askyesno("SystemControl Agent",
+                               "Start the agent automatically when Windows starts?\n\n"
+                               "It runs quietly in the tray so this PC always shows up in your Controller.",
+                               parent=self.root):
+            self.auto.set(True)
+            self.toggle_auto()
+
+    # ------------------------------------------------------------ updates from the agent thread
+    def _set_controllers(self, items):
+        self.ctrl.delete(0, "end")
+        for it in items or ["(none connected)"]:
+            self.ctrl.insert("end", it)
+
+    def poll(self):
+        try:
+            while True:
+                ev = self.agent.events.get_nowait()
+                if ev[0] == "log":
+                    self.log.insert(0, f"{ev[1]}   {ev[2]}")
+                    if self.log.size() > 200:
+                        self.log.delete(200, "end")
+                elif ev[0] == "sessions":
+                    self._set_controllers(ev[1])
+                elif ev[0] == "pin":
+                    self.pin.config(text=ev[1])
+                elif ev[0] == "fatal":
+                    self.status.config(text="● Stopped", foreground="#b91c1c")
+                    self.show()
+                    messagebox.showerror("SystemControl Agent", ev[1], parent=self.root)
+                    self.quit()
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                cmd = self.cmds.get_nowait()
+                if cmd == "show":
+                    self.show()
+                elif cmd == "quit":
+                    self.quit()
+        except queue.Empty:
+            pass
+        self.root.after(250, self.poll)
+
+    def run(self):
+        self.root.mainloop()

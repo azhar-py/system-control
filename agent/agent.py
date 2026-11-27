@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import platform
+import queue
 import secrets
 import socket
 import sys
@@ -61,6 +62,43 @@ class Agent:
         self.capture_pool = ThreadPoolExecutor(max_workers=1)
         self.failures: dict[str, tuple[int, float]] = {}  # ip -> (count, locked_until)
         self.azc = None
+        self.loop = None
+        self.events: queue.Queue = queue.Queue()  # consumed by the UI: ("log", time, text) / ("sessions", [..])
+        self.notify_cb = None  # set by the UI: callable(title, text) -> Windows notification
+        self.sessions: dict[int, dict] = {}  # id(ws) -> {"ws", "ip", "name", "input"}
+
+    # ---------------------------------------------------------------- events / notifications
+    def emit(self, text: str, notify: bool = False, title: str = "SystemControl Agent") -> None:
+        log.info(text)
+        self.events.put(("log", time.strftime("%H:%M:%S"), text))
+        if notify and self.notify_cb:
+            try:
+                self.notify_cb(title, text)
+            except Exception:
+                log.exception("notification failed")
+
+    def _publish_sessions(self) -> None:
+        self.events.put(("sessions", [f"{s['name']}  ({s['ip']})" for s in self.sessions.values()]))
+
+    def save_cfg(self) -> None:
+        save_json(self.cfg_path, self.cfg)
+
+    def reset_pairing(self) -> None:
+        """New PIN, forget every paired controller and disconnect them."""
+        self.cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
+        self.cfg["tokens"] = []
+        self.save_cfg()
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self._kick_all(), self.loop)
+        self.events.put(("pin", self.pin))
+        self.emit("Pairing reset: new PIN created, controllers must pair again", notify=True)
+
+    async def _kick_all(self):
+        for sess in list(self.sessions.values()):
+            try:
+                await sess["ws"].close(code=1008, reason="pairing reset")
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- info
     @property
@@ -90,40 +128,43 @@ class Agent:
             ok |= hmac.compare_digest(t, token)
         return ok
 
-    async def _authenticate(self, ws, ip: str, data: dict) -> bool:
+    async def _authenticate(self, ws, ip: str, data: dict):
+        """Returns the controller's name when authenticated, else None."""
         cmd = data.get("cmd")
         if cmd not in ("auth", "pair"):
             await ws.send(json.dumps({"type": "auth_required"}))
-            return False
+            return None
         if self._locked(ip):
             await ws.send(json.dumps({"type": "auth_failed", "reason": "Too many attempts, try again in a minute"}))
-            return False
+            return None
         if cmd == "auth":
             token = str(data.get("token", ""))
             if token and self._token_ok(token):
                 await ws.send(json.dumps({"type": "auth_ok", "info": self.info()}))
-                return True
+                return str(data.get("name") or ip)[:60]
             await ws.send(json.dumps({"type": "auth_failed", "reason": "Not paired"}))
-            return False
+            return None
         # cmd == "pair"
         if hmac.compare_digest(str(data.get("pin", "")), self.pin):
             token = secrets.token_urlsafe(32)
             self.cfg["tokens"].append(token)
             save_json(self.cfg_path, self.cfg)
             self.failures.pop(ip, None)
-            log.info("paired new controller %s (%s)", data.get("name", "?"), ip)
+            name = str(data.get("name") or ip)[:60]
+            self.emit(f"Paired with new controller: {name} ({ip})", notify=True)
             await ws.send(json.dumps({"type": "paired", "token": token, "info": self.info()}))
-            return True
+            return name
         self._record_failure(ip)
+        self.emit(f"Wrong PIN attempt from {ip}", notify=True)
         await ws.send(json.dumps({"type": "auth_failed", "reason": "Wrong PIN"}))
-        return False
+        return None
 
     # ---------------------------------------------------------------- connection
     async def handler(self, ws):
         ip = ws.remote_address[0] if ws.remote_address else "?"
         log.info("connection from %s", ip)
         stream_task = None
-        authed = False
+        sess = None
         try:
             await ws.send(json.dumps({"type": "hello", **self.info()}))
             async for raw in ws:
@@ -135,22 +176,32 @@ class Agent:
                         raise ValueError
                 except ValueError:
                     continue
-                if not authed:
-                    authed = await self._authenticate(ws, ip, data)
+                if sess is None:
+                    name = await self._authenticate(ws, ip, data)
+                    if name is not None:
+                        sess = {"ws": ws, "ip": ip, "name": name, "input": False}
+                        self.sessions[id(ws)] = sess
+                        self.emit(f"Controller connected: {name} ({ip})", notify=True)
+                        self._publish_sessions()
                     continue
-                stream_task = await self._command(ws, data, stream_task)
+                stream_task = await self._command(ws, data, stream_task, sess)
         except websockets.ConnectionClosed:
             pass
         finally:
             if stream_task:
                 stream_task.cancel()
+            if sess:
+                self.sessions.pop(id(ws), None)
+                self.emit(f"Controller disconnected: {sess['name']} ({ip})", notify=True)
+                self._publish_sessions()
             log.info("disconnected %s", ip)
 
     async def _reply(self, ws, cmd, ok=True, detail=""):
         await ws.send(json.dumps({"type": "result", "cmd": cmd, "ok": ok, "detail": detail}))
 
-    async def _command(self, ws, data: dict, stream_task):
+    async def _command(self, ws, data: dict, stream_task, sess: dict):
         cmd = data.get("cmd")
+        who = sess["name"]
         try:
             if cmd == "info":
                 await ws.send(json.dumps({"type": "info", "info": self.info()}))
@@ -161,26 +212,35 @@ class Agent:
                 quality = min(max(int(data.get("quality", 55)), 20), 95)
                 scale = min(max(float(data.get("scale", 0.5)), 0.1), 1.0)
                 stream_task = asyncio.create_task(self._stream(ws, fps, quality, scale))
+                self.emit(f"{who} is viewing this screen", notify=True)
             elif cmd == "screen_stop":
                 if stream_task:
                     stream_task.cancel()
                     stream_task = None
-            elif cmd == "mouse":  # high frequency: no reply on success
-                self.input.mouse(data)
-            elif cmd == "key":
-                self.input.key(data)
-            elif cmd == "type":
-                self.input.type_text(data.get("text", ""))
+                    self.emit(f"{who} stopped viewing this screen")
+            elif cmd in ("mouse", "key", "type"):  # high frequency: no reply on success
+                if cmd == "mouse":
+                    self.input.mouse(data)
+                elif cmd == "key":
+                    self.input.key(data)
+                else:
+                    self.input.type_text(data.get("text", ""))
+                if not sess["input"]:
+                    sess["input"] = True
+                    self.emit(f"{who} is controlling this PC (mouse/keyboard)", notify=True)
             elif cmd == "set_wallpaper":
                 await self._wallpaper(data)
+                self.emit(f"Wallpaper changed by {who}", notify=True)
                 await self._reply(ws, cmd, detail="Wallpaper changed")
             elif cmd == "message":
                 text = str(data.get("text", ""))[:500]
                 if not text:
                     raise ValueError("empty message")
+                self.emit(f"Message from {who}: {text}")
                 self.actions.message(text)
                 await self._reply(ws, cmd, detail="Message shown")
             elif cmd in ("lock", "shutdown", "restart", "sleep"):
+                self.emit(f"{who} requested: {cmd}", notify=True)
                 await self._reply(ws, cmd, detail=f"{cmd} requested")  # reply first: the PC may go down
                 getattr(self.actions, cmd)()
             else:
@@ -250,48 +310,64 @@ class Agent:
         log.info("advertising %s on %s:%d", self.name, ip, self.port)
 
     async def run(self):
+        self.loop = asyncio.get_running_loop()
         async with websockets.serve(self.handler, "0.0.0.0", self.port, max_size=MAX_MESSAGE):
             await self._advertise()
+            self.emit(f"Agent started: visible on the network as '{self.name}'")
             try:
                 await asyncio.Future()
             finally:
                 await self.azc.async_close()
 
 
-def _show_pin_window(pin: str, name: str):
-    """Small window so the PIN is visible even when running as a windowless .exe."""
+def _setup_logging():
+    handlers = [logging.FileHandler(config_dir() / "agent.log", encoding="utf-8")]
+    if sys.stderr is not None:  # windowless .exe has no console
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
+
+
+def _selftest() -> int:
+    """Used by CI on the built .exe: checks every dependency was bundled and the window can open."""
+    lines, ok = [], True
+    for mod in ("websockets", "zeroconf", "mss", "PIL", "pynput.mouse", "pynput.keyboard", "pystray", "tkinter"):
+        try:
+            __import__(mod)
+            lines.append(f"ok   {mod}")
+        except Exception as e:
+            ok = False
+            lines.append(f"FAIL {mod}: {e}")
     try:
-        import os
-        import tkinter as tk
-    except ImportError:
-        return
-
-    def build():
-        root = tk.Tk()
-        root.title("SystemControl Agent")
-        root.geometry("320x190")
-        tk.Label(root, text=f"Agent running on {name}", font=("Segoe UI", 11)).pack(pady=(14, 2))
-        tk.Label(root, text="Pairing PIN", font=("Segoe UI", 9)).pack()
-        tk.Label(root, text=pin, font=("Consolas", 30, "bold")).pack()
-        tk.Label(root, text="Closing this window keeps the agent running.", font=("Segoe UI", 8)).pack(pady=4)
-        tk.Button(root, text="Quit agent", command=lambda: os._exit(0)).pack()
-        root.protocol("WM_DELETE_WINDOW", root.iconify)
-        root.mainloop()
-
-    threading.Thread(target=build, daemon=True).start()
+        import tkinter
+        root = tkinter.Tk()
+        root.destroy()
+        lines.append("ok   tk window")
+        from .screen import capture_jpeg
+        lines.append(f"ok   screen capture ({len(capture_jpeg())} bytes)")
+    except Exception as e:
+        ok = False
+        lines.append(f"FAIL gui/screen: {e}")
+    text = "\n".join(lines)
+    (config_dir() / "selftest.txt").write_text(text, encoding="utf-8")
+    print(text)
+    return 0 if ok else 1
 
 
 def main():
     p = argparse.ArgumentParser(description="SystemControl Agent")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--dry-run", action="store_true", help="log power/wallpaper actions instead of doing them")
-    p.add_argument("--background", action="store_true", help="do not show the PIN window")
+    p.add_argument("--background", action="store_true", help="start hidden in the system tray")
+    p.add_argument("--no-gui", action="store_true", help="headless: no window, no tray")
     p.add_argument("--no-input", action="store_true", help="refuse remote mouse/keyboard control")
     p.add_argument("--install-startup", action="store_true", help="run the agent at Windows login")
     p.add_argument("--remove-startup", action="store_true")
+    p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    _setup_logging()
 
+    if args.selftest:
+        sys.exit(_selftest())
     if args.install_startup or args.remove_startup:
         set_autostart(args.install_startup)
         print("Startup entry", "added" if args.install_startup else "removed")
@@ -305,13 +381,31 @@ def main():
             pass
 
     agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input)
-    print(f"\n  SystemControl Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n")
-    if not args.background:
-        _show_pin_window(agent.pin, agent.name)
-    try:
-        asyncio.run(agent.run())
-    except KeyboardInterrupt:
-        pass
+    print(f"\n  SystemControl Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n", flush=True)
+
+    ui = None
+    if not args.no_gui:
+        try:
+            from .ui import AgentUI
+            ui = AgentUI(agent, start_hidden=args.background)
+        except Exception:
+            log.exception("could not start the agent window; running headless")
+
+    def serve():
+        try:
+            asyncio.run(agent.run())
+        except Exception as e:
+            log.exception("agent stopped")
+            agent.events.put(("fatal", f"The agent could not run: {e}\n\nIs another copy already running?"))
+
+    if ui:
+        threading.Thread(target=serve, daemon=True).start()
+        ui.run()
+    else:
+        try:
+            serve()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":
