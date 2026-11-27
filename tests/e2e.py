@@ -75,6 +75,26 @@ try:
     ws2.send(json.dumps({"cmd": "voice_stop"})); r = recv(ws2); assert r["ok"] and "KB" in r["detail"], r
     print("voice to PC ok:", r["detail"])
 
+    # ---- security alerts: a brute-force attempt is reported to the paired controller (ws2)
+    for _ in range(3):
+        bad = connect(f"ws://127.0.0.1:{port}", proxy=None, legacy=True)
+        recv(bad)  # hello
+        bad.send(json.dumps({"cmd": "pair", "pin": "111111"})); recv(bad)  # auth_failed
+        bad.close()
+    alert = None
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            m = ws2.recv(timeout=5)
+        except TimeoutError:
+            break
+        if not isinstance(m, bytes):
+            m = json.loads(m)
+            if m.get("type") == "alert":
+                alert = m; break
+    assert alert and alert["kind"] == "bruteforce" and "PIN" in alert["text"], alert
+    print("security alert ok:", alert["text"])
+
     ws2.send(json.dumps({"cmd": "screen_start", "fps": 5, "scale": 0.3}))
     msg = ws2.recv(timeout=8)
     if isinstance(msg, bytes):

@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import io
 import json
@@ -71,6 +72,8 @@ class Agent:
         self.events: queue.Queue = queue.Queue()  # consumed by the UI: ("log", time, text) / ("sessions", [..])
         self.notify_cb = None  # set by the UI: callable(title, text) -> Windows notification
         self.sessions: dict[int, dict] = {}  # id(ws) -> {"ws", "ip", "name", "input"}
+        self._saved_fp = self._fp(self.cfg)  # fingerprint of pin+tokens as last written by us
+        self.alerts: list = []  # recent security alerts (also sent to connected controllers)
 
     # ---------------------------------------------------------------- events / notifications
     def emit(self, text: str, notify: bool = False, title: str = "SystemControl Agent") -> None:
@@ -87,6 +90,7 @@ class Agent:
 
     def save_cfg(self) -> None:
         save_json(self.cfg_path, self.cfg)
+        self._saved_fp = self._fp(self.cfg)
 
     def reset_pairing(self) -> None:
         """New PIN, forget every paired controller and disconnect them."""
@@ -104,6 +108,62 @@ class Agent:
                 await sess["ws"].close(code=1008, reason="pairing reset")
             except Exception:
                 pass
+
+    # ---------------------------------------------------------------- security alerts
+    @staticmethod
+    def _fp(cfg: dict) -> str:
+        """Fingerprint of the sensitive parts of the config (PIN + trust tokens)."""
+        raw = json.dumps({"pin": cfg.get("pin"), "tokens": sorted(cfg.get("tokens", []))}, sort_keys=True)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def security_alert(self, text: str, kind: str = "warning", notify: bool = True) -> None:
+        """Flag suspicious use of the agent itself, and tell every connected controller."""
+        stamp = time.strftime("%H:%M:%S")
+        self.alerts.insert(0, (stamp, kind, text))
+        del self.alerts[200:]
+        self.emit(f"⚠ SECURITY: {text}", notify=notify, title="SystemControl security alert")
+        if self.loop:
+            try:
+                asyncio.run_coroutine_threadsafe(self._broadcast_alert(kind, text, stamp), self.loop)
+            except Exception:
+                log.exception("could not broadcast security alert")
+
+    async def _broadcast_alert(self, kind: str, text: str, stamp: str) -> None:
+        msg = json.dumps({"type": "alert", "kind": kind, "text": text, "agent": self.name, "time": stamp})
+        for sess in list(self.sessions.values()):
+            try:
+                await sess["ws"].send(msg)
+            except Exception:
+                pass
+
+    def _config_changed_on_disk(self):
+        """Return the on-disk config if its PIN/tokens differ from what we last wrote, else None."""
+        disk = load_json(self.cfg_path, None)
+        if not isinstance(disk, dict):
+            return None
+        return disk if self._fp(disk) != self._saved_fp else None
+
+    async def _watch_config(self):
+        """Detect edits to the trust file made outside the app (e.g. a planted backdoor token)."""
+        while True:
+            await asyncio.sleep(15)
+            try:
+                disk = self._config_changed_on_disk()
+                if disk is None:
+                    continue
+                added = set(disk.get("tokens", [])) - set(self.cfg.get("tokens", []))
+                pin_changed = disk.get("pin") != self.cfg.get("pin")
+                self.cfg = disk  # reflect reality so the agent and the file agree
+                self._saved_fp = self._fp(disk)
+                if added:
+                    self.security_alert("Trust file changed outside the app: a new controller key was added. "
+                                        "If this was not you, reset the PIN now.", kind="tamper")
+                elif pin_changed:
+                    self.security_alert("The PIN was changed outside the app.", kind="tamper")
+                else:
+                    self.security_alert("The trust file was changed outside the app.", kind="tamper")
+            except Exception:
+                log.exception("config watch failed")
 
     # ---------------------------------------------------------------- audio
     def set_allow_mic(self, allowed: bool) -> None:
@@ -194,6 +254,11 @@ class Agent:
         count += 1
         self.failures[ip] = (count, time.monotonic() + LOCKOUT_SECONDS)
         log.warning("failed auth from %s (%d/%d)", ip, count, MAX_FAILS)
+        if count >= MAX_FAILS:
+            self.security_alert(f"{ip} was locked out after {count} wrong PIN attempts - someone may be "
+                                f"trying to break in.", kind="bruteforce")
+        elif count == 3:
+            self.security_alert(f"{count} wrong PIN attempts from {ip}.", kind="bruteforce")
 
     def _token_ok(self, token: str) -> bool:
         ok = False
@@ -225,6 +290,8 @@ class Agent:
             self.failures.pop(ip, None)
             name = str(data.get("name") or ip)[:60]
             self.emit(f"Paired with new controller: {name} ({ip})", notify=True)
+            self.security_alert(f"A new controller '{name}' ({ip}) just paired with this PC.",
+                                kind="new_pair", notify=False)
             await ws.send(json.dumps({"type": "paired", "token": token, "info": self.info()}))
             return name, token
         self._record_failure(ip)
@@ -432,10 +499,12 @@ class Agent:
             await self._advertise()
             self.emit(f"Agent started: visible on the network as '{self.name}'")
             watcher = asyncio.create_task(self._watch_network())
+            cfg_watch = asyncio.create_task(self._watch_config())
             try:
                 await asyncio.Future()
             finally:
                 watcher.cancel()
+                cfg_watch.cancel()
                 await self.azc.async_close()
 
 

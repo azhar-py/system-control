@@ -9,7 +9,7 @@ import time
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
                              QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 from websockets.sync.client import connect
@@ -139,6 +139,7 @@ class Device(QObject):
     info_changed = pyqtSignal()
     result = pyqtSignal(str, bool, str)  # command, ok, detail
     audio_failed = pyqtSignal(str)  # "system" | "mic" | "voice": the agent refused or could not start it
+    alert = pyqtSignal(str, str)  # security alert from the PC: (kind, text)
     frame_ready = pyqtSignal()
 
     def __init__(self, main, data: dict):
@@ -306,6 +307,8 @@ class Device(QObject):
             else:
                 self.result.emit("pair", False, reason)
             self._set_state(UNPAIRED)
+        elif t == "alert":
+            self.alert.emit(m.get("kind", "warning"), m.get("text", ""))
         elif t == "result":
             if m.get("ok") and m.get("cmd") in POWER_NOTE:
                 self.note = POWER_NOTE[m["cmd"]]
@@ -657,6 +660,8 @@ class MainWindow(QMainWindow):
         self.devices: dict[str, Device] = {}
         self.items: dict[str, QListWidgetItem] = {}
 
+        self.alerts: list = []  # (time, device, kind, text), newest first
+        self.tray = self._make_tray()
         self.count = QLabel("Devices")
         self.list = QListWidget()
         self.list.currentItemChanged.connect(self.on_select)
@@ -673,6 +678,9 @@ class MainWindow(QMainWindow):
         row.addWidget(add)
         row.addWidget(rem)
         ll.addLayout(row)
+        self.alerts_btn = QPushButton("⚠ Security alerts")
+        self.alerts_btn.clicked.connect(self.show_alerts)
+        ll.addWidget(self.alerts_btn)
         self.panel = DevicePanel(self)
         split = QSplitter()
         split.addWidget(left)
@@ -706,6 +714,7 @@ class MainWindow(QMainWindow):
         self.list.addItem(item)
         dev.state_changed.connect(lambda old, new, d=dev: self.on_state(d, old, new))
         dev.info_changed.connect(lambda d=dev: self.refresh_item(d))
+        dev.alert.connect(lambda kind, text, d=dev: self.on_alert(d, kind, text))
         self.refresh_item(dev)
         self.update_count()
         return dev
@@ -719,6 +728,57 @@ class MainWindow(QMainWindow):
     def update_count(self):
         online = sum(d.state == ONLINE for d in self.devices.values())
         self.count.setText(f"Devices on your network  ({online} online / {len(self.devices)})")
+
+    def _make_tray(self):
+        try:
+            from PyQt6.QtWidgets import QSystemTrayIcon
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return None
+            tray = QSystemTrayIcon(QIcon(resource_path("assets/control.ico")), self)
+            tray.setToolTip("SystemControl")
+            tray.show()
+            return tray
+        except Exception:
+            return None
+
+    def on_alert(self, dev: Device, kind: str, text: str):
+        stamp = time.strftime("%H:%M:%S")
+        self.alerts.insert(0, (stamp, dev.name, kind, text))
+        del self.alerts[200:]
+        self.alerts_btn.setText(f"⚠ Security alerts ({len(self.alerts)})")
+        self.statusBar().showMessage(f"⚠ {dev.name}: {text}", 15000)
+        item = self.items.get(dev.key)
+        if item:
+            item.setToolTip(f"Last alert {stamp}: {text}")
+        if self.tray:
+            try:
+                from PyQt6.QtWidgets import QSystemTrayIcon
+                self.tray.showMessage(f"⚠ {dev.name} - unusual activity", text,
+                                      QSystemTrayIcon.MessageIcon.Warning, 12000)
+            except Exception:
+                pass
+
+    def show_alerts(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Security alerts")
+        dlg.resize(560, 420)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Unusual activity reported by your PCs (newest first):"))
+        lst = QListWidget()
+        if self.alerts:
+            for stamp, name, kind, text in self.alerts:
+                lst.addItem(f"{stamp}  [{name}]  {text}")
+        else:
+            lst.addItem("No alerts yet.")
+        lay.addWidget(lst, 1)
+        buttons = QDialogButtonBox()
+        clear = buttons.addButton("Clear", QDialogButtonBox.ButtonRole.ResetRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        buttons.button(QDialogButtonBox.StandardButton.Close).clicked.connect(dlg.accept)
+        clear.clicked.connect(lambda: (self.alerts.clear(), self.alerts_btn.setText("⚠ Security alerts"), dlg.accept()))
+        lay.addWidget(buttons)
+        dlg.exec()
 
     def on_state(self, dev: Device, old: str, new: str):
         self.refresh_item(dev)

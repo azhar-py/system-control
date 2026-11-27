@@ -51,6 +51,20 @@ assert pin2 == pin
 wait(lambda: dev.state == ONLINE, 20, "automatic reconnect")
 print("4. agent started again -> reconnected automatically with no PIN ok")
 
+# controller receives security alerts in the background
+got_alerts = []
+dev.alert.connect(lambda kind, text: got_alerts.append((kind, text)))
+for _ in range(3):
+    bad = __import__("websockets.sync.client", fromlist=["connect"]).connect(
+        f"ws://127.0.0.1:{PORT}", proxy=None, legacy=True)
+    bad.recv(timeout=5)
+    bad.send(__import__("json").dumps({"cmd": "pair", "pin": "999999"})); bad.recv(timeout=5)
+    bad.close()
+wait(lambda: any(k == "bruteforce" for k, t in got_alerts), 8, "brute-force alert at controller")
+win.on_alert(dev, *got_alerts[0])
+assert win.alerts and win.alerts[0][1] == dev.name
+print("5b. controller got security alert:", got_alerts[0][1])
+
 results = []
 dev.result.connect(lambda c, ok, d: results.append((c, ok, d)))
 assert dev.audio_start("system")
