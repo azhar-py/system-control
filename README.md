@@ -19,8 +19,8 @@ No Python needed. Every push to `main` rebuilds these automatically:
 
 | Program | Put it on | Download |
 |---|---|---|
-| **SystemControl Agent** | every PC you want to manage | [**SystemControlAgent.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControlAgent.exe) |
-| **SystemControl Controller** | your own PC | [**SystemControlController.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControlController.exe) |
+| **SystemControl Agent** | every PC you want to manage | [**agent.exe**](https://github.com/azhar-py/system-control/releases/latest/download/agent.exe) |
+| **SystemControl Controller** | your own PC | [**control.exe**](https://github.com/azhar-py/system-control/releases/latest/download/control.exe) |
 
 All builds and older versions: [Releases page](https://github.com/azhar-py/system-control/releases).
 
@@ -29,11 +29,11 @@ All builds and older versions: [Releases page](https://github.com/azhar-py/syste
 
 ## Quick start
 
-1. **On each PC to manage:** download and run `SystemControlAgent.exe`.
+1. **On each PC to manage:** download and run `agent.exe`.
    - Allow the Windows Firewall prompt for **Private networks**.
    - Choose **Yes** when asked to start with Windows (so the PC is always available).
    - Note the **6-digit PIN** shown in its window.
-2. **On your PC:** download and run `SystemControlController.exe`.
+2. **On your PC:** download and run `control.exe`.
 3. The managed PC appears in the list. Click it, enter the PIN **once**, and you're connected.
 
 After pairing, everything is automatic: when a PC starts, its agent starts and the controller connects by itself.
@@ -156,7 +156,7 @@ agent/        agent.py (server, pairing, commands), ui.py (window, tray, notific
 controller/   controller.py (PyQt6 app: device list, auto-reconnect, remote screen)
 common/       protocol.py (shared constants and helpers)
 tests/        e2e.py (agent protocol), controller_flow.py (pair, offline, auto-reconnect)
-build.py, build_windows.bat, .github/workflows/build.yml
+assets/ (icons), tools/make_icons.py, build.py, build_windows.bat, .github/workflows/build.yml
 ```
 
 Tests: `python tests/e2e.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offscreen`) `python tests/controller_flow.py`.

@@ -7,7 +7,7 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageDraw
 
-from common.protocol import local_ip
+from common.protocol import local_ip, resource_path
 
 from .actions import IS_WINDOWS, is_autostart, set_autostart
 
@@ -16,6 +16,10 @@ BLUE = (37, 99, 235, 255)
 
 
 def make_icon(size: int = 64) -> Image.Image:
+    try:  # the same artwork as agent.exe
+        return Image.open(resource_path("assets/agent.png")).convert("RGBA").resize((size, size))
+    except Exception:
+        pass
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle((4, 8, size - 4, size - 20), 6, fill=BLUE)
@@ -65,6 +69,10 @@ class AgentUI:
         self.cmds: queue.Queue = queue.Queue()  # tray-thread -> tk-thread requests
         self.root = tk.Tk()
         self.root.title("SystemControl Agent")
+        try:
+            self.root.iconbitmap(resource_path("assets/agent.ico"))  # Windows window/taskbar icon
+        except Exception:
+            pass
         self.root.geometry("470x640")
         self.root.minsize(420, 560)
         self._build()

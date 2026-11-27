@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import sys
 from pathlib import Path
 
 APP_NAME = "SystemControl"
@@ -9,6 +10,12 @@ VERSION = "0.1.0"
 DEFAULT_PORT = 8765
 SERVICE_TYPE = "_syscontrol._tcp.local."
 MAX_MESSAGE = 64 * 1024 * 1024  # wallpapers are sent as base64 inside one message
+
+
+def resource_path(rel: str) -> str:
+    """Path to a bundled file (works from source and inside the PyInstaller .exe)."""
+    base = getattr(sys, "_MEIPASS", None) or str(Path(__file__).resolve().parent.parent)
+    return str(Path(base) / rel)
 
 
 def config_dir() -> Path:

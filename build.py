@@ -1,14 +1,16 @@
-"""Build the two Windows programs with PyInstaller:  python build.py  ->  dist/SystemControlAgent.exe, dist/SystemControlController.exe"""
+"""Build the two Windows programs with PyInstaller:  python build.py  ->  dist/agent.exe, dist/control.exe"""
+import os
 import sys
 
 import PyInstaller.__main__ as pyi
 
-COMMON = ["--noconfirm", "--clean", "--onefile", "--windowed", "--collect-submodules", "zeroconf",
-          "--collect-submodules", "websockets"]
+DATA = f"assets{os.pathsep}assets"  # icons are also used inside the app windows
+COMMON = ["--noconfirm", "--clean", "--onefile", "--windowed", "--add-data", DATA,
+          "--collect-submodules", "zeroconf", "--collect-submodules", "websockets"]
 
-pyi.run(COMMON + ["--name", "SystemControlAgent",
+pyi.run(COMMON + ["--name", "agent", "--icon", "assets/agent.ico",
                   "--hidden-import", "pystray._win32",
                   "--hidden-import", "pynput.keyboard._win32", "--hidden-import", "pynput.mouse._win32",
                   "run_agent.py"])
-pyi.run(COMMON + ["--name", "SystemControlController", "run_controller.py"])
-print("Built: dist/SystemControlAgent.exe and dist/SystemControlController.exe", file=sys.stderr)
+pyi.run(COMMON + ["--name", "control", "--icon", "assets/control.ico", "run_controller.py"])
+print("Built: dist/agent.exe and dist/control.exe", file=sys.stderr)

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1: New file names and icons
+- Programs are now named **`agent.exe`** (managed PC) and **`control.exe`** (your PC).
+- Both have their own **icon**: blue monitor for the agent, teal monitor with a pointer for the controller.
+  The icons also appear on the program windows and in the agent's tray.
+
 ## v0.2.0: Agent window, notifications, auto-reconnect, automatic releases
 
 ### Agent (managed PC)

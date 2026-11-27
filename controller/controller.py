@@ -15,7 +15,8 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QH
 from websockets.sync.client import connect
 from zeroconf import IPVersion, ServiceBrowser, ServiceStateChange, Zeroconf
 
-from common.protocol import DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, config_dir, load_json, save_json
+from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, config_dir, load_json, resource_path,
+                             save_json)
 
 QUALITY = {  # label -> (fps, jpeg quality, scale)
     "Low (fast)": (6, 40, 0.35),
@@ -701,6 +702,7 @@ def main():
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(resource_path("assets/control.ico")))
     win = MainWindow()
     win.show()
     sys.exit(app.exec())
