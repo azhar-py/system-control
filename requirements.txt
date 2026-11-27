@@ -1,0 +1,6 @@
+websockets>=17
+zeroconf>=0.130
+mss>=9
+Pillow>=10
+PyQt6>=6.6
+pynput>=1.7
