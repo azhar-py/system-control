@@ -17,30 +17,39 @@ running the **Agent** (online or offline), and then:
 
 ## ⬇️ Download (Windows)
 
-No Python needed. Every push to `main` rebuilds these automatically:
+No Python needed. Use the **installers** (recommended) — each runs a normal Next → Install wizard:
 
-| Program | Put it on | Download |
-|---|---|---|
-| **SystemControl Agent** | every PC you want to manage | [**agent.exe**](https://github.com/azhar-py/system-control/releases/latest/download/agent.exe) |
-| **SystemControl Controller** | your own PC | [**control.exe**](https://github.com/azhar-py/system-control/releases/latest/download/control.exe) |
+| Installer | Install it on | What it does | Download |
+|---|---|---|---|
+| **Controller Setup** | your own PC | Installs and puts a **desktop icon** you double-click | [**SystemControl-Controller-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControl-Controller-Setup.exe) |
+| **Agent Setup** | every PC you want to manage | Installs and runs **in the background** (no desktop icon), starts with Windows automatically | [**SystemControl-Agent-Setup.exe**](https://github.com/azhar-py/system-control/releases/latest/download/SystemControl-Agent-Setup.exe) |
 
-All builds and older versions: [Releases page](https://github.com/azhar-py/system-control/releases).
+Prefer no installer? The plain programs are also on the
+[Releases page](https://github.com/azhar-py/system-control/releases):
+[agent.exe](https://github.com/azhar-py/system-control/releases/latest/download/agent.exe),
+[control.exe](https://github.com/azhar-py/system-control/releases/latest/download/control.exe).
 
-> Windows SmartScreen may warn about an unknown publisher because the programs are not code-signed.
-> Click **More info → Run anyway**.
+> Windows SmartScreen may warn about an unknown publisher because the installers are not code-signed.
+> Click **More info → Run anyway**. The installers are per-user, so they need no administrator rights.
 
 ## Quick start
 
-1. **On each PC to manage:** download and run `agent.exe`.
+1. **On each PC to manage:** run **SystemControl-Agent-Setup.exe**.
+   - It installs the agent and starts it in the background. There is **no desktop icon** by design.
    - Allow the Windows Firewall prompt for **Private networks**.
-   - Choose **Yes** in the **one-time setup** question. This is the only permission you give: after that the
-     agent starts silently in the background every time Windows starts, with no questions.
-   - Note the **6-digit PIN** shown in its window.
-2. **On your PC:** download and run `control.exe`.
+   - The first launch shows a **one-time setup** window with the **6-digit PIN**. Choose **Yes** to let it
+     run at every login. Note the PIN, then you can close the window — it keeps running in the tray.
+2. **On your PC:** run **SystemControl-Controller-Setup.exe**, then open **SystemControl Controller** from
+   the new **desktop icon**.
 3. The managed PC appears in the list. Click it, enter the PIN **once**, and you're connected.
 
-After pairing, everything is automatic: when a PC starts and you log in, its agent starts silently in the
-background and the controller connects by itself. Nothing needs to be clicked on either side.
+After pairing, everything is automatic: when a managed PC starts and someone logs in, its agent starts
+silently in the background and the controller connects by itself.
+
+### Uninstall
+
+Both appear in **Windows Settings → Apps → Installed apps** (or Control Panel → Programs). Removing the agent
+also removes its background auto-start.
 
 ## How it works
 
@@ -133,12 +142,15 @@ python run_controller.py        # your PC
 ### Build the `.exe` files yourself
 
 - **Automatically:** push to `main`. The GitHub Actions workflow in `.github/workflows/build.yml` runs the
-  tests, builds both programs on a Windows runner, self-tests them, and publishes them to the
+  tests, builds both programs on a Windows runner, self-tests them, builds the two installers with
+  [Inno Setup](https://jrsoftware.org/isinfo.php), and publishes everything to the
   [`latest` release](https://github.com/azhar-py/system-control/releases/latest). Push a tag like
   `v1.0.0` to publish a versioned release.
-- **Manually (on Windows):** run `build_windows.bat`; the files appear in `dist\`.
+- **Manually (on Windows):** run `build_windows.bat` to produce `dist\agent.exe` and `dist\control.exe`.
+  To also build the installers, install Inno Setup, then run (with the version you want):
+  `set SC_VERSION=1.0.0 && iscc installer\agent.iss && iscc installer\controller.iss`
 
-PyInstaller can't build Windows programs from Linux or macOS.
+The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows programs from Linux or macOS.
 
 ## Troubleshooting
 

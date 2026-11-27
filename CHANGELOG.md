@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.1: Windows installers
+- Proper **setup programs** built with Inno Setup, so there is a real install step:
+  - **SystemControl-Controller-Setup.exe** installs the controller and creates a **desktop icon**.
+  - **SystemControl-Agent-Setup.exe** installs the agent to run **silently in the background** with
+    auto-start, and deliberately creates **no desktop icon**.
+- Both installers are per-user (no administrator rights needed) and show up in Windows "Installed apps"
+  for a clean uninstall; removing the agent also removes its auto-start.
+- The plain `agent.exe` / `control.exe` are still published for anyone who prefers no installer.
+- CI now builds and publishes the installers alongside the programs.
+
 ## v0.3.1: Silent background agent, protected Quit, Unlink
 - **One-time permission.** The first run asks a single question explaining everything the agent may do. After
   *Yes* the agent starts with Windows silently in the background and never asks again.
