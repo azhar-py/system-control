@@ -47,7 +47,7 @@ wait(lambda: dev.state == OFFLINE, 15, "offline after agent stopped")
 print("3. agent stopped -> device shows:", dev.status_text())
 
 agent, pin2 = start_agent()          # same config dir -> same trusted token
-assert pin2 == pin
+assert pin2 != pin, "PIN must change after it was used to pair"
 wait(lambda: dev.state == ONLINE, 20, "automatic reconnect")
 print("4. agent started again -> reconnected automatically with no PIN ok")
 

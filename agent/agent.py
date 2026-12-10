@@ -40,6 +40,7 @@ log = logging.getLogger("agent")
 
 MAX_FAILS = 5
 LOCKOUT_SECONDS = 60
+MAX_FAILS_ALL = 15  # wrong PINs from all addresses together within LOCKOUT_SECONDS before pairing pauses
 MAX_WALLPAPER_BYTES = 40 * 1024 * 1024
 
 
@@ -66,6 +67,7 @@ class Agent:
         self.input = InputController(dry_run=dry_run, log=log.info, enabled=allow_input)
         self.capture_pool = ThreadPoolExecutor(max_workers=1)
         self.failures: dict[str, tuple[int, float]] = {}  # ip -> (count, locked_until)
+        self.recent_fails: list[float] = []  # times of wrong PINs from any address (stops guessing from many IPs)
         self.azc = None
         self._ip = ""
         self.loop = None
@@ -243,11 +245,26 @@ class Agent:
                 "version": VERSION}
 
     # ---------------------------------------------------------------- auth
-    def _locked(self, ip: str) -> bool:
+    def _prune_failures(self) -> None:
+        now = time.monotonic()
+        self.recent_fails = [t for t in self.recent_fails if now - t < LOCKOUT_SECONDS]
+        for ip, (_, until) in list(self.failures.items()):
+            if now >= until:  # quiet for a full lockout period: forget this address
+                del self.failures[ip]
+
+    def _locked(self, ip: str, pairing: bool = False) -> bool:
+        self._prune_failures()
+        if pairing and len(self.recent_fails) >= MAX_FAILS_ALL:  # paired controllers still get in
+            return True
         count, until = self.failures.get(ip, (0, 0.0))
         return count >= MAX_FAILS and time.monotonic() < until
 
     def _record_failure(self, ip: str) -> None:
+        self._prune_failures()
+        self.recent_fails.append(time.monotonic())
+        if len(self.recent_fails) == MAX_FAILS_ALL:
+            self.security_alert(f"{MAX_FAILS_ALL} wrong PIN attempts in a minute from different addresses - "
+                                f"pairing is paused for a minute.", kind="bruteforce")
         count, until = self.failures.get(ip, (0, 0.0))
         if time.monotonic() >= until and count >= MAX_FAILS:
             count = 0
@@ -272,7 +289,7 @@ class Agent:
         if cmd not in ("auth", "pair"):
             await ws.send(json.dumps({"type": "auth_required"}))
             return None
-        if self._locked(ip):
+        if self._locked(ip, pairing=cmd == "pair"):
             await ws.send(json.dumps({"type": "auth_failed", "reason": "Too many attempts, try again in a minute"}))
             return None
         if cmd == "auth":
@@ -286,7 +303,10 @@ class Agent:
         if hmac.compare_digest(str(data.get("pin", "")), self.pin):
             token = secrets.token_urlsafe(32)
             self.cfg["tokens"].append(token)
-            save_json(self.cfg_path, self.cfg)
+            # A PIN works only once: anyone who saw it can't use it later to pair another controller.
+            self.cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
+            self.save_cfg()  # not save_json: the tamper watch must know this change was ours
+            self.events.put(("pin", self.pin))
             self.failures.pop(ip, None)
             name = str(data.get("name") or ip)[:60]
             self.emit(f"Paired with new controller: {name} ({ip})", notify=True)

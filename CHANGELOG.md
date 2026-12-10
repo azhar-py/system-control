@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+- **Controller: "All computers" overview.** The right side shows every PC as a tile (connected first);
+  click one to open it in the same window, "← All computers" goes back.
+- **Agent: one-time PINs.** After a controller pairs, the agent makes a new PIN, so a PIN someone saw
+  earlier can't be used to pair later.
+- **Agent: no false alarm after pairing.** Pairing no longer triggers "trust file changed outside the app".
+- **Agent: network-wide PIN guessing limit.** 15 wrong PINs within a minute from any mix of addresses
+  pauses new pairing for a minute (already-paired controllers still connect).
+- Old wrong-PIN records are now cleared, and the apps report the right version number.
+
 ## v0.4.2: Shorter installer names
 - Installers are now named **Controller-Setup.exe** and **Agent-Setup.exe** (was
   SystemControl-Controller-Setup.exe / SystemControl-Agent-Setup.exe).

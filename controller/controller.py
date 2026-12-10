@@ -9,9 +9,10 @@ import time
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-                             QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
-                             QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,
+                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                             QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
+                             QVBoxLayout, QWidget)
 from websockets.sync.client import connect
 from zeroconf import IPVersion, ServiceBrowser, ServiceStateChange, Zeroconf
 
@@ -416,6 +417,78 @@ class ScreenLabel(QLabel):
         e.accept()
 
 
+# ------------------------------------------------------------------ right-hand overview of all PCs
+TILE_W, TILE_H = 220, 120
+STATE_ORDER = {ONLINE: 0, UNPAIRED: 1, OFFLINE: 2}
+
+
+class DeviceGrid(QWidget):
+    """Tiles for every PC (connected ones first). Clicking a tile opens it in the same window."""
+    opened = pyqtSignal(str)  # device key
+
+    def __init__(self):
+        super().__init__()
+        self.heading = QLabel("All computers")
+        self.heading.setStyleSheet("font-size: 18px; font-weight: bold;")
+        self.hint = QLabel("Click a computer to open it.")
+        self.hint.setStyleSheet("color:#888;")
+        self.inner = QWidget()
+        self.grid = QGridLayout(self.inner)
+        self.grid.setSpacing(12)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(self.inner)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.heading)
+        lay.addWidget(self.hint)
+        lay.addWidget(scroll, 1)
+        self._devices: list = []
+        self._cols = 0
+
+    def set_devices(self, devices):
+        self._devices = sorted(devices, key=lambda d: (STATE_ORDER.get(d.state, 3), d.name.lower()))
+        self._rebuild()
+
+    def _columns(self) -> int:
+        return max(1, (self.width() - 24) // (TILE_W + 12))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self._columns() != self._cols:
+            self._rebuild()
+
+    def _tile(self, dev) -> QPushButton:
+        b = QPushButton(f"{dev.name}\n{dev.host}\n{dev.status_text()}")
+        b.setIcon(dot_icon(STATE_COLOR[dev.state]))
+        b.setFixedSize(TILE_W, TILE_H)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        border = STATE_COLOR[dev.state]
+        b.setStyleSheet(f"QPushButton {{ text-align:left; padding:12px; border:2px solid {border};"
+                        f" border-radius:10px; font-size:13px; }}"
+                        f"QPushButton:hover {{ background: rgba(127,127,127,0.15); }}")
+        b.setToolTip("Open " + dev.name)
+        b.clicked.connect(lambda _=False, k=dev.key: self.opened.emit(k))
+        return b
+
+    def _rebuild(self):
+        while self.grid.count():
+            w = self.grid.takeAt(0).widget()
+            if w:
+                w.hide()  # deleteLater runs later; hide now so old tiles never show under new ones
+                w.setParent(None)
+                w.deleteLater()
+        self._cols = self._columns()
+        online = sum(d.state == ONLINE for d in self._devices)
+        self.heading.setText(f"All computers  ({online} connected / {len(self._devices)})")
+        if not self._devices:
+            self.grid.addWidget(QLabel("No computers yet. Waiting for PCs on your network, or use \"Add by IP...\"."), 0, 0)
+            return
+        for i, dev in enumerate(self._devices):
+            self.grid.addWidget(self._tile(dev), i // self._cols, i % self._cols)
+
+
 # ------------------------------------------------------------------ right-hand panel
 class DevicePanel(QWidget):
     """Controls for the currently selected device."""
@@ -425,6 +498,8 @@ class DevicePanel(QWidget):
         self.main = main
         self.dev: Device | None = None
 
+        self.btn_back = QPushButton("← All computers")
+        self.btn_back.clicked.connect(lambda _=False: self.main.show_overview())
         self.title = QLabel("Select a device")
         self.title.setStyleSheet("font-size: 18px; font-weight: bold;")
         self.state = QLabel("")
@@ -479,7 +554,10 @@ class DevicePanel(QWidget):
             row2.addWidget(w)
         row2.addStretch()
         lay = QVBoxLayout(self)
-        lay.addWidget(self.title)
+        top = QHBoxLayout()
+        top.addWidget(self.btn_back)
+        top.addWidget(self.title, 1)
+        lay.addLayout(top)
         lay.addWidget(self.state)
         lay.addWidget(self.btn_pair)
         lay.addLayout(row1)
@@ -664,6 +742,8 @@ class MainWindow(QMainWindow):
         self.tray = self._make_tray()
         self.count = QLabel("Devices")
         self.list = QListWidget()
+        # Click focus only: with tab/window focus Qt would pick the first PC and open it by itself.
+        self.list.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.list.currentItemChanged.connect(self.on_select)
         self.list.itemClicked.connect(self.on_click)
         add = QPushButton("Add by IP...")
@@ -682,9 +762,14 @@ class MainWindow(QMainWindow):
         self.alerts_btn.clicked.connect(self.show_alerts)
         ll.addWidget(self.alerts_btn)
         self.panel = DevicePanel(self)
+        self.grid = DeviceGrid()
+        self.grid.opened.connect(self.open_device)
+        self.stack = QStackedWidget()  # right side: overview of all PCs, or the opened PC
+        self.stack.addWidget(self.grid)
+        self.stack.addWidget(self.panel)
         split = QSplitter()
         split.addWidget(left)
-        split.addWidget(self.panel)
+        split.addWidget(self.stack)
         split.setStretchFactor(1, 1)
         split.setSizes([280, 820])
         self.setCentralWidget(split)
@@ -711,7 +796,13 @@ class MainWindow(QMainWindow):
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, dev.key)
         self.items[dev.key] = item
+        current = self.list.currentItem()
+        self.list.blockSignals(True)  # Qt auto-selects the first item added; don't open it by itself
         self.list.addItem(item)
+        self.list.setCurrentItem(current)
+        if current is None:
+            self.list.clearSelection()
+        self.list.blockSignals(False)
         dev.state_changed.connect(lambda old, new, d=dev: self.on_state(d, old, new))
         dev.info_changed.connect(lambda d=dev: self.refresh_item(d))
         dev.alert.connect(lambda kind, text, d=dev: self.on_alert(d, kind, text))
@@ -724,10 +815,38 @@ class MainWindow(QMainWindow):
         if item:
             item.setText(f"{dev.name}\n{dev.host}  •  {dev.status_text()}")
             item.setIcon(dot_icon(STATE_COLOR[dev.state]))
+        self.refresh_grid()
 
     def update_count(self):
         online = sum(d.state == ONLINE for d in self.devices.values())
         self.count.setText(f"Devices on your network  ({online} online / {len(self.devices)})")
+        self.refresh_grid()
+
+    def refresh_grid(self):
+        if hasattr(self, "grid"):
+            self.grid.set_devices(list(self.devices.values()))
+
+    # -- right side: overview of all PCs <-> one opened PC, in the same window
+    def open_device(self, key: str):
+        dev = self.devices.get(key)
+        item = self.items.get(key)
+        if not dev or not item:
+            return
+        if self.list.currentItem() is item:
+            self.on_select(item, None)  # already selected: currentItemChanged won't fire
+        else:
+            self.list.setCurrentItem(item)  # -> on_select binds it and shows its page
+        if dev.state == UNPAIRED:
+            self.panel.pair()
+
+    def show_overview(self):
+        self.list.blockSignals(True)
+        self.list.setCurrentItem(None)
+        self.list.clearSelection()
+        self.list.blockSignals(False)
+        self.panel.bind(None)
+        self.refresh_grid()
+        self.stack.setCurrentWidget(self.grid)
 
     def _make_tray(self):
         try:
@@ -874,7 +993,7 @@ class MainWindow(QMainWindow):
 
     def remove_device(self, dev: Device):
         if self.panel.dev is dev:
-            self.panel.bind(None)
+            self.show_overview()
         dev.close()
         key = next((k for k, d in self.devices.items() if d is dev), None)
         if key is not None:
@@ -886,7 +1005,12 @@ class MainWindow(QMainWindow):
 
     def on_select(self, item, _prev):
         dev = self.devices.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
-        self.panel.bind(dev)
+        if dev is None:
+            self.show_overview()
+            return
+        if self.panel.dev is not dev:
+            self.panel.bind(dev)
+        self.stack.setCurrentWidget(self.panel)
 
     def on_click(self, item):
         dev = self.devices.get(item.data(Qt.ItemDataRole.UserRole))
