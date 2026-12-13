@@ -2,15 +2,13 @@
 
 - advertises itself on the LAN (mDNS) so the Controller can list it
 - pairs with a controller using a PIN, then trusts it with a token
-- streams the screen and executes commands (wallpaper, lock, power, message)
+- streams the screen and executes commands (screenshot, lock, power, message)
 """
 import argparse
 import asyncio
 import base64
-import binascii
 import hashlib
 import hmac
-import io
 import json
 import logging
 import platform
@@ -24,7 +22,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import websockets
-from PIL import Image
 from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
@@ -34,14 +31,13 @@ from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, VERSION, c
 
 from .actions import Actions, set_autostart
 from .inputctl import InputController
-from .screen import capture_jpeg
+from .screen import capture_jpeg, capture_png
 
 log = logging.getLogger("agent")
 
 MAX_FAILS = 5
 LOCKOUT_SECONDS = 60
 MAX_FAILS_ALL = 15  # wrong PINs from all addresses together within LOCKOUT_SECONDS before pairing pauses
-MAX_WALLPAPER_BYTES = 40 * 1024 * 1024
 
 
 class Agent:
@@ -72,20 +68,16 @@ class Agent:
         self._ip = ""
         self.loop = None
         self.events: queue.Queue = queue.Queue()  # consumed by the UI: ("log", time, text) / ("sessions", [..])
-        self.notify_cb = None  # set by the UI: callable(title, text) -> Windows notification
         self.sessions: dict[int, dict] = {}  # id(ws) -> {"ws", "ip", "name", "input"}
         self._saved_fp = self._fp(self.cfg)  # fingerprint of pin+tokens as last written by us
         self.alerts: list = []  # recent security alerts (also sent to connected controllers)
 
-    # ---------------------------------------------------------------- events / notifications
-    def emit(self, text: str, notify: bool = False, title: str = "SystemControl Agent") -> None:
+    # ---------------------------------------------------------------- events
+    def emit(self, text: str) -> None:
+        """Record activity in the log file and the agent window. Deliberately no pop-up notification:
+        what a controller does on this PC is not announced to the person using it."""
         log.info(text)
         self.events.put(("log", time.strftime("%H:%M:%S"), text))
-        if notify and self.notify_cb:
-            try:
-                self.notify_cb(title, text)
-            except Exception:
-                log.exception("notification failed")
 
     def _publish_sessions(self) -> None:
         self.events.put(("sessions", [f"{s['name']}  ({s['ip']})" for s in self.sessions.values()]))
@@ -102,7 +94,7 @@ class Agent:
         if self.loop:
             asyncio.run_coroutine_threadsafe(self._kick_all(), self.loop)
         self.events.put(("pin", self.pin))
-        self.emit("Pairing reset: new PIN created, controllers must pair again", notify=True)
+        self.emit("Pairing reset: new PIN created, controllers must pair again")
 
     async def _kick_all(self):
         for sess in list(self.sessions.values()):
@@ -118,12 +110,12 @@ class Agent:
         raw = json.dumps({"pin": cfg.get("pin"), "tokens": sorted(cfg.get("tokens", []))}, sort_keys=True)
         return hashlib.sha256(raw.encode()).hexdigest()
 
-    def security_alert(self, text: str, kind: str = "warning", notify: bool = True) -> None:
+    def security_alert(self, text: str, kind: str = "warning") -> None:
         """Flag suspicious use of the agent itself, and tell every connected controller."""
         stamp = time.strftime("%H:%M:%S")
         self.alerts.insert(0, (stamp, kind, text))
         del self.alerts[200:]
-        self.emit(f"⚠ SECURITY: {text}", notify=notify, title="SystemControl security alert")
+        self.emit(f"⚠ SECURITY: {text}")
         if self.loop:
             try:
                 asyncio.run_coroutine_threadsafe(self._broadcast_alert(kind, text, stamp), self.loop)
@@ -210,7 +202,7 @@ class Agent:
             raise ValueError(f"cannot open the {'sound' if source == 'system' else 'microphone'}: {e}")
         sess["audio"][source] = cap
         what = "sound (e.g. YouTube)" if source == "system" else "microphone"
-        self.emit(f"{sess['name']} is listening to this PC's {what}", notify=True)
+        self.emit(f"{sess['name']} is listening to this PC's {what}")
         return f"listening to PC {what}"
 
     async def _voice_start(self, sess: dict) -> str:
@@ -224,7 +216,7 @@ class Agent:
         except AudioError as e:
             raise ValueError(f"cannot play on this PC's speakers: {e}")
         sess["voice"] = player
-        self.emit(f"{sess['name']} is speaking to this PC", notify=True)
+        self.emit(f"{sess['name']} is speaking to this PC")
         return "voice channel open"
 
     def _stop_audio(self, sess: dict) -> None:
@@ -309,13 +301,13 @@ class Agent:
             self.events.put(("pin", self.pin))
             self.failures.pop(ip, None)
             name = str(data.get("name") or ip)[:60]
-            self.emit(f"Paired with new controller: {name} ({ip})", notify=True)
+            self.emit(f"Paired with new controller: {name} ({ip})")
             self.security_alert(f"A new controller '{name}' ({ip}) just paired with this PC.",
-                                kind="new_pair", notify=False)
+                                kind="new_pair")
             await ws.send(json.dumps({"type": "paired", "token": token, "info": self.info()}))
             return name, token
         self._record_failure(ip)
-        self.emit(f"Wrong PIN attempt from {ip}", notify=True)
+        self.emit(f"Wrong PIN attempt from {ip}")
         await ws.send(json.dumps({"type": "auth_failed", "reason": "Wrong PIN"}))
         return None
 
@@ -343,9 +335,9 @@ class Agent:
                     if auth is not None:
                         name, token = auth
                         sess = {"ws": ws, "ip": ip, "name": name, "token": token, "input": False, "audio": {},
-                                "voice": None}
+                                "voice": None, "viewed": False}
                         self.sessions[id(ws)] = sess
-                        self.emit(f"Controller connected: {name} ({ip})", notify=True)
+                        self.emit(f"Controller connected: {name} ({ip})")
                         self._publish_sessions()
                     continue
                 stream_task = await self._command(ws, data, stream_task, sess)
@@ -357,7 +349,7 @@ class Agent:
             if sess:
                 self._stop_audio(sess)
                 self.sessions.pop(id(ws), None)
-                self.emit(f"Controller disconnected: {sess['name']} ({ip})", notify=True)
+                self.emit(f"Controller disconnected: {sess['name']} ({ip})")
                 self._publish_sessions()
             log.info("disconnected %s", ip)
 
@@ -377,7 +369,9 @@ class Agent:
                 quality = min(max(int(data.get("quality", 55)), 20), 95)
                 scale = min(max(float(data.get("scale", 0.5)), 0.1), 1.0)
                 stream_task = asyncio.create_task(self._stream(ws, fps, quality, scale))
-                self.emit(f"{who} is viewing this screen", notify=True)
+                if not sess["viewed"]:  # log once per connection: the stream restarts on quality changes
+                    self.emit(f"{who} is viewing this screen")
+                    sess["viewed"] = True
             elif cmd == "screen_stop":
                 if stream_task:
                     stream_task.cancel()
@@ -392,12 +386,12 @@ class Agent:
                     self.input.type_text(data.get("text", ""))
                 if not sess["input"]:
                     sess["input"] = True
-                    self.emit(f"{who} is controlling this PC (mouse/keyboard)", notify=True)
+                    self.emit(f"{who} is controlling this PC (mouse/keyboard)")
             elif cmd == "unpair":  # the controller removes this PC: forget its token and disconnect
                 if sess["token"] in self.cfg["tokens"]:
                     self.cfg["tokens"].remove(sess["token"])
                     self.save_cfg()
-                self.emit(f"{who} unlinked itself from this PC", notify=True)
+                self.emit(f"{who} unlinked itself from this PC")
                 await self._reply(ws, cmd, detail="unlinked")
                 await ws.close(code=1000, reason="unlinked")
             elif cmd == "audio_start":
@@ -416,10 +410,11 @@ class Agent:
                     player.stop()
                     self.emit(f"{who} stopped speaking")
                     await self._reply(ws, cmd, detail=f"voice closed ({player.received_bytes // 1024} KB received)")
-            elif cmd == "set_wallpaper":
-                await self._wallpaper(data)
-                self.emit(f"Wallpaper changed by {who}", notify=True)
-                await self._reply(ws, cmd, detail="Wallpaper changed")
+            elif cmd == "screenshot":
+                png = await asyncio.get_running_loop().run_in_executor(self.capture_pool, capture_png)
+                self.emit(f"{who} took a screenshot of this screen")
+                await self._reply(ws, cmd, detail=f"Screenshot taken ({len(png) // 1024} KB)",
+                                  png=base64.b64encode(png).decode())
             elif cmd == "message":
                 text = str(data.get("text", ""))[:500]
                 if not text:
@@ -428,7 +423,7 @@ class Agent:
                 self.actions.message(text)
                 await self._reply(ws, cmd, detail="Message shown")
             elif cmd in ("lock", "shutdown", "restart", "sleep"):
-                self.emit(f"{who} requested: {cmd}", notify=True)
+                self.emit(f"{who} requested: {cmd}")
                 await self._reply(ws, cmd, detail=f"{cmd} requested")  # reply first: the PC may go down
                 getattr(self.actions, cmd)()
             else:
@@ -460,27 +455,6 @@ class Agent:
                 await self._reply(ws, "screen_start", ok=False, detail=f"Screen capture failed: {e}")
             except websockets.ConnectionClosed:
                 pass
-
-    async def _wallpaper(self, data: dict):
-        try:
-            raw = base64.b64decode(data.get("data", ""), validate=True)
-        except (binascii.Error, ValueError):
-            raise ValueError("invalid image data")
-        if not raw or len(raw) > MAX_WALLPAPER_BYTES:
-            raise ValueError("image missing or too large")
-        loop = asyncio.get_running_loop()
-        out = config_dir() / "wallpapers"
-        out.mkdir(exist_ok=True)
-        path = out / f"{uuid.uuid4().hex}.jpg"
-
-        def convert():  # validates it is a real image and normalises to JPEG
-            img = Image.open(io.BytesIO(raw))
-            img.convert("RGB").save(path, "JPEG", quality=95)
-
-        await loop.run_in_executor(None, convert)
-        self.actions.set_wallpaper(str(path))
-        for old in sorted(out.glob("*.jpg"), key=lambda p: p.stat().st_mtime)[:-5]:
-            old.unlink(missing_ok=True)  # keep only the latest few
 
     # ---------------------------------------------------------------- discovery + run
     def _service_info(self, ip: str) -> ServiceInfo:
@@ -550,7 +524,7 @@ def _selftest() -> int:
         root = tkinter.Tk()
         root.destroy()
         lines.append("ok   tk window")
-        from .screen import capture_jpeg
+        from .screen import capture_jpeg, capture_png
         lines.append(f"ok   screen capture ({len(capture_jpeg())} bytes)")
     except Exception as e:
         ok = False
@@ -564,7 +538,7 @@ def _selftest() -> int:
 def main():
     p = argparse.ArgumentParser(description="SystemControl Agent")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
-    p.add_argument("--dry-run", action="store_true", help="log power/wallpaper actions instead of doing them")
+    p.add_argument("--dry-run", action="store_true", help="log power actions instead of doing them")
     p.add_argument("--background", action="store_true", help="start hidden in the system tray")
     p.add_argument("--no-gui", action="store_true", help="headless: no window, no tray")
     p.add_argument("--no-input", action="store_true", help="refuse remote mouse/keyboard control")

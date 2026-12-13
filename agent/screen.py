@@ -1,4 +1,4 @@
-"""Screen capture -> JPEG bytes. mss handles are per-thread, so keep them thread-local."""
+"""Screen capture -> JPEG/PNG bytes. mss handles are per-thread, so keep them thread-local."""
 import io
 import threading
 
@@ -8,18 +8,32 @@ from PIL import Image
 _local = threading.local()
 
 
-def capture_jpeg(quality: int = 60, scale: float = 0.5, monitor: int = 1) -> bytes:
+def _grab(monitor: int = 1) -> Image.Image:
     sct = getattr(_local, "sct", None)
     if sct is None:
         sct = _local.sct = mss.mss()
     monitors = sct.monitors  # index 0 = all screens combined
     idx = monitor if 0 < monitor < len(monitors) else (1 if len(monitors) > 1 else 0)
     shot = sct.grab(monitors[idx])
-    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+def capture_jpeg(quality: int = 60, scale: float = 0.5, monitor: int = 1) -> bytes:
+    img = _grab(monitor)
     if scale < 1:
-        img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))), Image.BILINEAR)
+        size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+        # BICUBIC keeps text readable when shrinking; reducing_gap makes it nearly as fast as bilinear.
+        img = img.resize(size, Image.BICUBIC, reducing_gap=3.0)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=quality)
+    # 4:2:0 chroma subsampling smears coloured text; turn it off for the sharp presets.
+    img.save(buf, "JPEG", quality=quality, subsampling=0 if quality >= 80 else 2)
+    return buf.getvalue()
+
+
+def capture_png(monitor: int = 1) -> bytes:
+    """Full-resolution, lossless screenshot."""
+    buf = io.BytesIO()
+    _grab(monitor).save(buf, "PNG", compress_level=1)  # level 1: fast, still far smaller than raw
     return buf.getvalue()
 
 

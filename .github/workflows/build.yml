@@ -47,7 +47,10 @@ jobs:
       - name: Build installers (Inno Setup)
         shell: pwsh
         run: |
-          $v = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.0.0' }
+          # tag builds use the tag (v1.2.3 -> 1.2.3); other builds use VERSION from common/protocol.py,
+          # so installed apps always show a real version and newer setups are offered as updates
+          $v = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME.TrimStart('v') } else {
+            (Select-String -Path common\protocol.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value }
           echo "SC_VERSION=$v" >> $env:GITHUB_ENV
           $env:SC_VERSION = $v
           choco install innosetup --no-progress -y

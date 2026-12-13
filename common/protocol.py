@@ -6,10 +6,10 @@ import sys
 from pathlib import Path
 
 APP_NAME = "SystemControl"
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 DEFAULT_PORT = 8765
 SERVICE_TYPE = "_syscontrol._tcp.local."
-MAX_MESSAGE = 64 * 1024 * 1024  # wallpapers are sent as base64 inside one message
+MAX_MESSAGE = 64 * 1024 * 1024  # full-resolution screenshots are sent as base64 inside one message
 
 
 def resource_path(rel: str) -> str:

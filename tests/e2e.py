@@ -28,11 +28,14 @@ try:
     ws2.send(json.dumps({"cmd": "bogus"})); assert not recv(ws2)["ok"]  # unknown command is rejected
     print("token auth ok")
 
-    buf = io.BytesIO(); Image.new("RGB", (64, 64), "red").save(buf, "PNG")
-    ws2.send(json.dumps({"cmd": "set_wallpaper", "data": base64.b64encode(buf.getvalue()).decode()}))
-    r = recv(ws2); assert r["ok"], r; print("wallpaper ok")
-    ws2.send(json.dumps({"cmd": "set_wallpaper", "data": base64.b64encode(b"notanimage").decode()}))
-    r = recv(ws2); assert not r["ok"]; print("bad wallpaper rejected ok")
+    ws2.send(json.dumps({"cmd": "set_wallpaper", "data": ""}))  # removed feature: now an unknown command
+    r = recv(ws2); assert not r["ok"] and r["detail"] == "Unknown command", r; print("wallpaper removed ok")
+    ws2.send(json.dumps({"cmd": "screenshot"})); r = recv(ws2)
+    if r["ok"]:
+        img = Image.open(io.BytesIO(base64.b64decode(r["png"]))); assert img.format == "PNG", img.format
+        print("screenshot ok", img.size)
+    else:
+        print("screenshot not available here:", r["detail"])
     for c in ("lock", "sleep", "restart", "shutdown"):
         ws2.send(json.dumps({"cmd": c})); r = recv(ws2); assert r["ok"], r
     ws2.send(json.dumps({"cmd": "message", "text": "hi"})); assert recv(ws2)["ok"]

@@ -1,4 +1,4 @@
-"""Agent window + system-tray icon + Windows notifications (tkinter + pystray)."""
+"""Agent window + system-tray icon (tkinter + pystray)."""
 import hmac
 import logging
 import os
@@ -8,7 +8,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from PIL import Image, ImageDraw
 
-from common.protocol import local_ip, resource_path
+from common.protocol import VERSION, local_ip, resource_path
 
 from .actions import IS_WINDOWS, is_autostart, set_autostart
 
@@ -31,7 +31,7 @@ def make_icon(size: int = 64) -> Image.Image:
 
 
 class Tray:
-    """System-tray icon. Its notify() shows a native Windows notification."""
+    """System-tray icon (menu to open / quit the agent)."""
 
     def __init__(self, ui):
         self.icon = None
@@ -44,17 +44,13 @@ class Tray:
                 pystray.MenuItem("Open SystemControl Agent", lambda: self.ui.post("show"), default=True),
                 pystray.MenuItem("Quit", lambda: self.ui.post("quit")),
             )
-            self.icon = pystray.Icon("SystemControlAgent", make_icon(), "SystemControl Agent", menu)
+            self.icon = pystray.Icon("SystemControlAgent", make_icon(), f"SystemControl Agent v{VERSION}", menu)
             self.icon.run_detached()
             return True
         except Exception:
             log.exception("system tray unavailable")
             self.icon = None
             return False
-
-    def notify(self, title: str, text: str) -> None:
-        if self.icon:
-            self.icon.notify(text, title)
 
     def stop(self) -> None:
         if self.icon:
@@ -69,7 +65,7 @@ class AgentUI:
         self.agent = agent
         self.cmds: queue.Queue = queue.Queue()  # tray-thread -> tk-thread requests
         self.root = tk.Tk()
-        self.root.title("SystemControl Agent")
+        self.root.title(f"SystemControl Agent  v{VERSION}")
         try:
             self.root.iconbitmap(resource_path("assets/agent.ico"))  # Windows window/taskbar icon
         except Exception:
@@ -79,8 +75,6 @@ class AgentUI:
         self._build()
         self.tray = Tray(self)
         self.tray_ok = self.tray.start()
-        if self.tray_ok:
-            agent.notify_cb = self.tray.notify
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         if start_hidden and self.tray_ok:
             self.root.withdraw()
@@ -91,7 +85,10 @@ class AgentUI:
     def _build(self):
         r = self.root
         pad = {"padx": 14}
-        ttk.Label(r, text="SystemControl Agent", font=("Segoe UI", 16, "bold")).pack(anchor="w", pady=(12, 0), **pad)
+        head = ttk.Frame(r)
+        head.pack(fill="x", pady=(12, 0), **pad)
+        ttk.Label(head, text="SystemControl Agent", font=("Segoe UI", 16, "bold")).pack(side="left")
+        ttk.Label(head, text=f"Version {VERSION}", foreground="#6b7280").pack(side="right", anchor="s", pady=(0, 4))
         self.status = ttk.Label(r, text="", foreground="#15803d")
         self.status.pack(anchor="w", **pad)
         self.status.config(text=f"● Running  -  visible as '{self.agent.name}' ({local_ip()})")
@@ -132,7 +129,7 @@ class AgentUI:
         ttk.Button(row, text="Quit agent (needs PIN)", command=self.request_quit).pack(side="right")
 
     # ------------------------------------------------------------ actions
-    def post(self, cmd: str):  # thread-safe
+    def post(self, cmd: str):  # thread-safe: "show" or "quit"
         self.cmds.put(cmd)
 
     def show(self):
@@ -197,9 +194,8 @@ class AgentUI:
                 "Allow this PC to be managed from your Controller?\n\n"
                 "If you choose Yes, the agent will:\n"
                 " - start automatically with Windows, silently in the background (no more questions)\n"
-                " - show notifications when a controller connects\n"
                 " - let paired controllers view the screen, use mouse/keyboard, play/record sound,\n"
-                "   change the wallpaper and lock or shut down this PC\n\n"
+                "   take screenshots and lock or shut down this PC\n\n"
                 "You can change this any time in the agent window.", parent=self.root):
             self.auto.set(True)
             self.toggle_auto()

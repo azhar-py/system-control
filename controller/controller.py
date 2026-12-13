@@ -1,6 +1,8 @@
 """SystemControl Controller: keeps a list of your PCs, shows who is online/offline,
 reconnects automatically, and lets you control the selected one."""
 import base64
+import binascii
+import html
 import json
 import socket
 import sys
@@ -9,26 +11,41 @@ import time
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout,
-                             QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                             QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
+                             QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                             QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+                             QStackedWidget, QVBoxLayout, QWidget)
 from websockets.sync.client import connect
 from zeroconf import IPVersion, ServiceBrowser, ServiceStateChange, Zeroconf
 
 from common.audio import (FRAME_SCREEN, FRAME_VOICE, SOURCE_FRAME, AudioError, Capture, Player)
-from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, config_dir, load_json, resource_path,
+from common.protocol import (DEFAULT_PORT, MAX_MESSAGE, SERVICE_TYPE, VERSION, config_dir, load_json, resource_path,
                              save_json)
 
-QUALITY = {  # label -> (fps, jpeg quality, scale)
+QUALITY = {  # label -> (fps, jpeg quality, scale of the remote screen)
     "Low (fast)": (6, 40, 0.35),
-    "Medium": (8, 55, 0.5),
-    "High": (10, 75, 0.8),
+    "Medium": (8, 60, 0.5),
+    "High": (10, 80, 0.75),
+    "Full HD (sharpest)": (12, 90, 1.0),
 }
+DEFAULT_QUALITY = "High"
+THUMB = (3, 50, 0.3)  # live tiles on "All computers": small and light so many PCs can stream at once
 OFFLINE, UNPAIRED, ONLINE = "offline", "unpaired", "online"
 STATE_COLOR = {OFFLINE: "#9ca3af", UNPAIRED: "#f59e0b", ONLINE: "#22c55e"}
 POWER_NOTE = {"shutdown": "Shut down", "restart": "Restarting...", "sleep": "Asleep"}
 RETRY_MS = 4000  # how often offline devices are retried
+
+
+def fit_pixmap(data: bytes, target: QWidget):
+    """Decode a JPEG and scale it to fill `target`, at the screen's real pixel density (sharp on HiDPI)."""
+    pm = QPixmap()
+    if not data or not pm.loadFromData(data):
+        return None
+    dpr = target.devicePixelRatioF()
+    pm = pm.scaled(int(target.width() * dpr), int(target.height() * dpr), Qt.AspectRatioMode.KeepAspectRatio,
+                   Qt.TransformationMode.SmoothTransformation)
+    pm.setDevicePixelRatio(dpr)
+    return pm
 
 
 def dot_icon(color: str) -> QIcon:
@@ -142,19 +159,22 @@ class Device(QObject):
     audio_failed = pyqtSignal(str)  # "system" | "mic" | "voice": the agent refused or could not start it
     alert = pyqtSignal(str, str)  # security alert from the PC: (kind, text)
     frame_ready = pyqtSignal()
+    screenshot = pyqtSignal(bytes)  # full-resolution PNG from the PC
 
     def __init__(self, main, data: dict):
         super().__init__()
         self.main = main
         self.id = data.get("id", "")
-        self.name = data.get("name") or data["host"]
+        self.name = data.get("name") or data["host"]  # the PC's own computer name
+        self.alias = data.get("alias", "")  # your name for it in this controller (Rename...)
         self.host, self.port = data["host"], int(data.get("port", DEFAULT_PORT))
         self.os = data.get("os", "")
         self.state = OFFLINE
         self.note = ""  # e.g. "Shut down" after a power command
         self.conn: Connection | None = None
         self._live: set = set()  # threads still running; referenced so Python never frees a running QThread
-        self.streaming = False
+        self.streaming = False  # full screen view in the device page
+        self.thumb = False  # small live tile on "All computers"
         self.players: dict[int, Player] = {}  # frame type -> player for sound coming from the PC
         self.voice: Capture | None = None  # our microphone, being sent to the PC
 
@@ -162,8 +182,15 @@ class Device(QObject):
     def key(self) -> str:
         return self.id or f"{self.host}:{self.port}"
 
+    @property
+    def display_name(self) -> str:
+        return self.alias or self.name
+
     def data(self) -> dict:
-        return {"id": self.id, "name": self.name, "host": self.host, "port": self.port, "os": self.os}
+        d = {"id": self.id, "name": self.name, "host": self.host, "port": self.port, "os": self.os}
+        if self.alias:
+            d["alias"] = self.alias
+        return d
 
     def status_text(self) -> str:
         if self.state == ONLINE:
@@ -193,7 +220,7 @@ class Device(QObject):
 
     def close(self):
         conn, self.conn = self.conn, None
-        self.streaming = False
+        self.streaming = self.thumb = False
         self.stop_audio()
         if conn:
             conn.close()
@@ -269,6 +296,13 @@ class Device(QObject):
     def take_frame(self):
         return self.conn.take_frame() if self.conn else None
 
+    def start_screen(self, fps: int, quality: int, scale: float) -> bool:
+        self.take_frame()  # drop any unclaimed frame so the next one is signalled again
+        return self.send({"cmd": "screen_start", "fps": fps, "quality": quality, "scale": scale})
+
+    def request_screenshot(self) -> bool:
+        return self.send({"cmd": "screenshot"})
+
     def pair(self, pin: str):
         if self.conn:
             self.conn.send({"cmd": "pair", "pin": pin.strip(), "name": socket.gethostname()})
@@ -277,7 +311,7 @@ class Device(QObject):
         if conn is not self.conn:
             return
         self.conn = None
-        self.streaming = False
+        self.streaming = self.thumb = False
         self.stop_audio()
         self._set_state(OFFLINE)
 
@@ -314,6 +348,11 @@ class Device(QObject):
             if m.get("ok") and m.get("cmd") in POWER_NOTE:
                 self.note = POWER_NOTE[m["cmd"]]
             cmd, ok = m.get("cmd", ""), bool(m.get("ok"))
+            if ok and cmd == "screenshot":
+                try:
+                    self.screenshot.emit(base64.b64decode(m.get("png", ""), validate=True))
+                except (binascii.Error, ValueError):
+                    ok, m["detail"] = False, "the PC sent an invalid image"
             if not ok and cmd in ("audio_start", "voice_start"):
                 src = m.get("source") if cmd == "audio_start" else "voice"
                 if src in ("system", "mic"):
@@ -358,10 +397,14 @@ class ScreenLabel(QLabel):
     def _norm(self, pos):
         """Map a widget position to 0..1 of the remote screen (None if outside the picture)."""
         pm = self.pixmap()
-        if pm is None or pm.isNull() or pm.width() == 0 or pm.height() == 0:
+        if pm is None or pm.isNull():
             return None
-        ox, oy = (self.width() - pm.width()) / 2, (self.height() - pm.height()) / 2
-        x, y = (pos.x() - ox) / pm.width(), (pos.y() - oy) / pm.height()
+        size = pm.deviceIndependentSize()  # logical size: the pixmap is sharper than 1:1 on HiDPI screens
+        w, h = size.width(), size.height()
+        if w <= 0 or h <= 0:
+            return None
+        ox, oy = (self.width() - w) / 2, (self.height() - h) / 2
+        x, y = (pos.x() - ox) / w, (pos.y() - oy) / h
         return (x, y) if 0 <= x <= 1 and 0 <= y <= 1 else None
 
     def _mouse(self, action, e, button="left"):
@@ -418,24 +461,80 @@ class ScreenLabel(QLabel):
 
 
 # ------------------------------------------------------------------ right-hand overview of all PCs
-TILE_W, TILE_H = 220, 120
+TILE_W, SHOT_H = 300, 169  # 16:9 live picture
 STATE_ORDER = {ONLINE: 0, UNPAIRED: 1, OFFLINE: 2}
 
 
+class Tile(QFrame):
+    """One PC on the overview: a live picture of its screen plus name and status. Click to open."""
+    clicked = pyqtSignal(object)  # Device
+    menu_requested = pyqtSignal(object, object)  # Device, global position
+
+    def __init__(self, dev):
+        super().__init__()
+        self.dev = dev
+        self.setFixedWidth(TILE_W + 16)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shot = QLabel()
+        self.shot.setFixedSize(TILE_W, SHOT_H)
+        self.shot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shot.setStyleSheet("background:#111; color:#888; border-radius:6px;")
+        self.text = QLabel()
+        self.text.setTextFormat(Qt.TextFormat.RichText)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(self.shot)
+        lay.addWidget(self.text)
+        dev.frame_ready.connect(self.on_frame)
+        self.update_info()
+
+    def update_info(self):
+        d = self.dev
+        color = STATE_COLOR[d.state]
+        self.text.setText(f"<span style='color:{color}'>●</span> <b>{html.escape(d.display_name)}</b><br>"
+                          f"<span style='color:#888'>{html.escape(d.host)}  •  {d.status_text()}</span>")
+        self.setStyleSheet(f"Tile {{ border:2px solid {color}; border-radius:10px; }}"
+                           f"Tile:hover {{ background: rgba(127,127,127,0.15); }}")
+        self.setToolTip("Open " + d.display_name)
+        if d.state != ONLINE:
+            self.shot.clear()
+            self.shot.setText("Not paired - click to pair" if d.state == UNPAIRED else d.status_text())
+        elif self.shot.pixmap() is None or self.shot.pixmap().isNull():
+            self.shot.setText("Waiting for screen...")
+
+    def on_frame(self):
+        if not self.isVisible():  # the device page has the screen now: leave the frame for it
+            return
+        pm = fit_pixmap(self.dev.take_frame(), self.shot)
+        if pm is not None:
+            self.shot.setPixmap(pm)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.dev)
+        elif e.button() == Qt.MouseButton.RightButton:
+            self.menu_requested.emit(self.dev, e.globalPosition().toPoint())
+
+
 class DeviceGrid(QWidget):
-    """Tiles for every PC (connected ones first). Clicking a tile opens it in the same window."""
+    """Live tiles for every PC (connected ones first). Clicking a tile opens it in the same window.
+
+    Tiles live as long as their device, so their live pictures keep updating; only the order is redone.
+    """
     opened = pyqtSignal(str)  # device key
+    menu_requested = pyqtSignal(object, object)  # Device, global position
 
     def __init__(self):
         super().__init__()
         self.heading = QLabel("All computers")
         self.heading.setStyleSheet("font-size: 18px; font-weight: bold;")
-        self.hint = QLabel("Click a computer to open it.")
+        self.hint = QLabel("Live view of every connected computer. Click one to open it, right-click to rename.")
         self.hint.setStyleSheet("color:#888;")
         self.inner = QWidget()
         self.grid = QGridLayout(self.inner)
         self.grid.setSpacing(12)
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.empty = QLabel("No computers yet. Waiting for PCs on your network, or use \"Add by IP...\".")
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -444,49 +543,48 @@ class DeviceGrid(QWidget):
         lay.addWidget(self.heading)
         lay.addWidget(self.hint)
         lay.addWidget(scroll, 1)
-        self._devices: list = []
+        self.tiles: dict = {}  # Device -> Tile
+        self._order: list = []
         self._cols = 0
 
     def set_devices(self, devices):
-        self._devices = sorted(devices, key=lambda d: (STATE_ORDER.get(d.state, 3), d.name.lower()))
-        self._rebuild()
+        devices = sorted(devices, key=lambda d: (STATE_ORDER.get(d.state, 3), d.display_name.lower()))
+        for dev in [d for d in self.tiles if d not in devices]:  # removed PCs
+            tile = self.tiles.pop(dev)
+            tile.hide()
+            tile.setParent(None)
+            tile.deleteLater()
+        for dev in devices:
+            tile = self.tiles.get(dev)
+            if tile is None:
+                tile = self.tiles[dev] = Tile(dev)
+                tile.clicked.connect(lambda d: self.opened.emit(d.key))
+                tile.menu_requested.connect(self.menu_requested)
+            tile.update_info()
+        online = sum(d.state == ONLINE for d in devices)
+        self.heading.setText(f"All computers  ({online} connected / {len(devices)})")
+        if devices != self._order or self._columns() != self._cols:
+            self._order = devices
+            self._relayout()
 
     def _columns(self) -> int:
-        return max(1, (self.width() - 24) // (TILE_W + 12))
+        return max(1, (self.width() - 24) // (TILE_W + 16 + 12))
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self._columns() != self._cols:
-            self._rebuild()
+            self._relayout()
 
-    def _tile(self, dev) -> QPushButton:
-        b = QPushButton(f"{dev.name}\n{dev.host}\n{dev.status_text()}")
-        b.setIcon(dot_icon(STATE_COLOR[dev.state]))
-        b.setFixedSize(TILE_W, TILE_H)
-        b.setCursor(Qt.CursorShape.PointingHandCursor)
-        border = STATE_COLOR[dev.state]
-        b.setStyleSheet(f"QPushButton {{ text-align:left; padding:12px; border:2px solid {border};"
-                        f" border-radius:10px; font-size:13px; }}"
-                        f"QPushButton:hover {{ background: rgba(127,127,127,0.15); }}")
-        b.setToolTip("Open " + dev.name)
-        b.clicked.connect(lambda _=False, k=dev.key: self.opened.emit(k))
-        return b
-
-    def _rebuild(self):
-        while self.grid.count():
-            w = self.grid.takeAt(0).widget()
-            if w:
-                w.hide()  # deleteLater runs later; hide now so old tiles never show under new ones
-                w.setParent(None)
-                w.deleteLater()
+    def _relayout(self):
+        while self.grid.count():  # take items out of the layout; the tiles themselves are kept
+            self.grid.takeAt(0)
         self._cols = self._columns()
-        online = sum(d.state == ONLINE for d in self._devices)
-        self.heading.setText(f"All computers  ({online} connected / {len(self._devices)})")
-        if not self._devices:
-            self.grid.addWidget(QLabel("No computers yet. Waiting for PCs on your network, or use \"Add by IP...\"."), 0, 0)
+        self.empty.setVisible(not self._order)
+        if not self._order:
+            self.grid.addWidget(self.empty, 0, 0)
             return
-        for i, dev in enumerate(self._devices):
-            self.grid.addWidget(self._tile(dev), i // self._cols, i % self._cols)
+        for i, dev in enumerate(self._order):
+            self.grid.addWidget(self.tiles[dev], i // self._cols, i % self._cols)
 
 
 # ------------------------------------------------------------------ right-hand panel
@@ -505,6 +603,9 @@ class DevicePanel(QWidget):
         self.state = QLabel("")
         self.btn_pair = QPushButton("Pair with PIN...")
         self.btn_pair.clicked.connect(lambda _=False: self.pair())
+        self.btn_rename = QPushButton("✎ Rename...")
+        self.btn_rename.setToolTip("Give this computer your own name (only in this controller)")
+        self.btn_rename.clicked.connect(lambda _=False: self.dev and self.main.rename_device(self.dev))
         self.screen = ScreenLabel()
         self.screen.command.connect(lambda c: self.dev and self.dev.send(c))
         self.screen.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -517,7 +618,7 @@ class DevicePanel(QWidget):
         self.btn_view.toggled.connect(self.toggle_view)
         self.quality = QComboBox()
         self.quality.addItems(QUALITY)
-        self.quality.setCurrentText("Medium")
+        self.quality.setCurrentText(DEFAULT_QUALITY)
         self.quality.currentTextChanged.connect(lambda _: self.btn_view.isChecked() and self.start_view())
         self.chk_remote = QCheckBox("Remote control (mouse + keyboard)")
         self.chk_remote.toggled.connect(self.toggle_remote)
@@ -529,8 +630,9 @@ class DevicePanel(QWidget):
         self.btn_snd.toggled.connect(lambda on: self.toggle_audio("system", on))
         self.btn_mic.toggled.connect(lambda on: self.toggle_audio("mic", on))
         self.btn_talk.toggled.connect(self.toggle_talk)
-        b_wall = QPushButton("Change wallpaper")
-        b_wall.clicked.connect(self.change_wallpaper)
+        b_shot = QPushButton("📷 Screenshot")
+        b_shot.setToolTip("Save a full-resolution picture of the PC's screen")
+        b_shot.clicked.connect(lambda: self.dev and self.main.take_screenshot(self.dev))
         b_msg = QPushButton("Send message")
         b_msg.clicked.connect(self.send_message)
         b_lock = QPushButton("Lock")
@@ -541,7 +643,7 @@ class DevicePanel(QWidget):
         b_restart.clicked.connect(lambda: self.simple("restart", confirm=True))
         b_off = QPushButton("Shut down")
         b_off.clicked.connect(lambda: self.simple("shutdown", confirm=True))
-        self.controls = [self.btn_view, self.quality, self.chk_remote, self.btn_snd, self.btn_mic, self.btn_talk, b_wall, b_msg, b_lock, b_sleep, b_restart, b_off]
+        self.controls = [self.btn_view, self.quality, self.chk_remote, self.btn_snd, self.btn_mic, self.btn_talk, b_shot, b_msg, b_lock, b_sleep, b_restart, b_off]
 
         row1, row2, row3 = QHBoxLayout(), QHBoxLayout(), QHBoxLayout()
         for w in (self.btn_snd, self.btn_mic, self.btn_talk):
@@ -550,13 +652,14 @@ class DevicePanel(QWidget):
         for w in (self.btn_view, self.quality, self.chk_remote):
             row1.addWidget(w)
         row1.addStretch()
-        for w in (b_wall, b_msg, b_lock, b_sleep, b_restart, b_off):
+        for w in (b_shot, b_msg, b_lock, b_sleep, b_restart, b_off):
             row2.addWidget(w)
         row2.addStretch()
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(self.btn_back)
         top.addWidget(self.title, 1)
+        top.addWidget(self.btn_rename)
         lay.addLayout(top)
         lay.addWidget(self.state)
         lay.addWidget(self.btn_pair)
@@ -610,6 +713,7 @@ class DevicePanel(QWidget):
     def refresh(self):
         d = self.dev
         self.btn_pair.setVisible(bool(d) and d.state == UNPAIRED)
+        self.btn_rename.setVisible(bool(d))
         for w in self.controls:
             w.setEnabled(bool(d) and d.state == ONLINE)
         if not d:
@@ -617,20 +721,23 @@ class DevicePanel(QWidget):
             self.state.setText("")
             self.screen.setText("Screen view will appear here")
             return
-        self.title.setText(d.name)
+        self.title.setTextFormat(Qt.TextFormat.RichText)
+        self.title.setText(html.escape(d.display_name) + (
+            f"   <span style='color:#888; font-size:12px; font-weight:normal'>({html.escape(d.name)})</span>"
+            if d.alias else ""))
         self.state.setText(f"{d.host}  •  {d.os}  •  {d.status_text()}")
         if d.state == ONLINE:
             pm = self.screen.pixmap()
             if pm is None or pm.isNull():
                 self.screen.setText("Screen view will appear here")
         else:
-            self.screen.setText({UNPAIRED: "Enter the PIN shown on that PC to pair"}.get(d.state, f"{d.name} is {d.status_text().lower()}"))
+            self.screen.setText({UNPAIRED: "Enter the PIN shown on that PC to pair"}.get(d.state, f"{d.display_name} is {d.status_text().lower()}"))
 
     # -- commands
     def pair(self, prompt="Enter the PIN shown on the remote PC:"):
         if not self.dev or self.dev.state != UNPAIRED:
             return
-        pin, ok = QInputDialog.getText(self, "Pair with " + self.dev.name, prompt, QLineEdit.EchoMode.Normal)
+        pin, ok = QInputDialog.getText(self, "Pair with " + self.dev.display_name, prompt, QLineEdit.EchoMode.Normal)
         if ok and pin.strip():
             self.dev.pair(pin)
 
@@ -653,8 +760,7 @@ class DevicePanel(QWidget):
             self.dev.streaming = False
 
     def start_view(self):
-        fps, quality, scale = QUALITY[self.quality.currentText()]
-        if self.dev and self.dev.send({"cmd": "screen_start", "fps": fps, "quality": quality, "scale": scale}):
+        if self.dev and self.dev.start_screen(*QUALITY[self.quality.currentText()]):
             self.dev.streaming = True
 
     def _uncheck(self, btn):
@@ -697,28 +803,16 @@ class DevicePanel(QWidget):
             self.main.statusBar().showMessage("Remote control ON: your mouse and keys now go to the remote PC", 6000)
 
     def on_frame(self):
-        data = self.dev.take_frame() if self.dev else None
-        pm = QPixmap()
-        if data and pm.loadFromData(data):
-            self.screen.setPixmap(pm.scaled(self.screen.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                            Qt.TransformationMode.SmoothTransformation))
+        if not self.isVisible():
+            return
+        pm = fit_pixmap(self.dev.take_frame() if self.dev else None, self.screen)
+        if pm is not None:
+            self.screen.setPixmap(pm)
 
     def simple(self, cmd, confirm=False):
-        if confirm and QMessageBox.question(self, "Confirm", f"{cmd.title()} {self.dev.name}?") != QMessageBox.StandardButton.Yes:
+        if confirm and QMessageBox.question(self, "Confirm", f"{cmd.title()} {self.dev.display_name}?") != QMessageBox.StandardButton.Yes:
             return
         self.dev.send({"cmd": cmd})
-
-    def change_wallpaper(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose wallpaper", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
-        if not path:
-            return
-        with open(path, "rb") as f:
-            raw = f.read()
-        if len(raw) > 30 * 1024 * 1024:
-            QMessageBox.warning(self, "Too large", "Please choose an image under 30 MB.")
-            return
-        self.dev.send({"cmd": "set_wallpaper", "name": path, "data": base64.b64encode(raw).decode()})
-        self.main.statusBar().showMessage("Uploading wallpaper...", 5000)
 
     def send_message(self):
         text, ok = QInputDialog.getText(self, "Send message", "Message to show on the remote PC:")
@@ -730,7 +824,7 @@ class DevicePanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SystemControl")
+        self.setWindowTitle(f"SystemControl Controller  v{VERSION}")
         self.resize(1100, 700)
         self.store_path = config_dir() / "controller.json"
         stored = load_json(self.store_path, {})
@@ -746,6 +840,8 @@ class MainWindow(QMainWindow):
         self.list.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.list.currentItemChanged.connect(self.on_select)
         self.list.itemClicked.connect(self.on_click)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._list_menu)
         add = QPushButton("Add by IP...")
         add.clicked.connect(self.add_manual)
         rem = QPushButton("Unlink")
@@ -764,6 +860,7 @@ class MainWindow(QMainWindow):
         self.panel = DevicePanel(self)
         self.grid = DeviceGrid()
         self.grid.opened.connect(self.open_device)
+        self.grid.menu_requested.connect(self.device_menu)
         self.stack = QStackedWidget()  # right side: overview of all PCs, or the opened PC
         self.stack.addWidget(self.grid)
         self.stack.addWidget(self.panel)
@@ -806,6 +903,8 @@ class MainWindow(QMainWindow):
         dev.state_changed.connect(lambda old, new, d=dev: self.on_state(d, old, new))
         dev.info_changed.connect(lambda d=dev: self.refresh_item(d))
         dev.alert.connect(lambda kind, text, d=dev: self.on_alert(d, kind, text))
+        # deferred: the save dialog must not run inside the network message handler
+        dev.screenshot.connect(lambda png, d=dev: QTimer.singleShot(0, lambda: self.save_screenshot(d, png)))
         self.refresh_item(dev)
         self.update_count()
         return dev
@@ -813,7 +912,7 @@ class MainWindow(QMainWindow):
     def refresh_item(self, dev: Device):
         item = self.items.get(dev.key)
         if item:
-            item.setText(f"{dev.name}\n{dev.host}  •  {dev.status_text()}")
+            item.setText(f"{dev.display_name}\n{dev.host}  •  {dev.status_text()}")
             item.setIcon(dot_icon(STATE_COLOR[dev.state]))
         self.refresh_grid()
 
@@ -825,6 +924,71 @@ class MainWindow(QMainWindow):
     def refresh_grid(self):
         if hasattr(self, "grid"):
             self.grid.set_devices(list(self.devices.values()))
+            self.update_live_wall()
+
+    # -- live pictures on "All computers": stream small frames only while that page is showing
+    def wall_visible(self) -> bool:
+        return hasattr(self, "stack") and self.stack.currentWidget() is self.grid
+
+    def update_live_wall(self):
+        show = self.wall_visible()
+        for dev in self.devices.values():
+            if show and dev.state == ONLINE and not dev.thumb and not dev.streaming:
+                dev.thumb = dev.start_screen(*THUMB)
+            elif not show and dev.thumb:
+                dev.thumb = False
+                dev.send({"cmd": "screen_stop"})
+
+    # -- rename / screenshot / per-device menu
+    def rename_device(self, dev: Device):
+        text, ok = QInputDialog.getText(
+            self, "Rename computer",
+            f"Name to show for this computer.\nIts own computer name is \"{dev.name}\". Leave empty to use it.",
+            QLineEdit.EchoMode.Normal, dev.alias or dev.name)
+        if not ok:
+            return
+        text = text.strip()[:60]
+        dev.alias = "" if text == dev.name else text
+        self.persist()
+        self.refresh_item(dev)
+        if self.panel.dev is dev:
+            self.panel.refresh()
+        self.statusBar().showMessage(f"Renamed to {dev.display_name}", 5000)
+
+    def take_screenshot(self, dev: Device):
+        if dev.request_screenshot():
+            self.statusBar().showMessage(f"Taking a screenshot of {dev.display_name}...", 8000)
+
+    def save_screenshot(self, dev: Device, png: bytes):
+        from PyQt6.QtCore import QStandardPaths
+        folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation) or ""
+        safe = "".join(c if c.isalnum() or c in "-_ " else "_" for c in dev.display_name).strip() or "screen"
+        default = f"{folder}/{safe} {time.strftime('%Y-%m-%d %H-%M-%S')}.png" if folder else f"{safe}.png"
+        path, _ = QFileDialog.getSaveFileName(self, f"Save screenshot of {dev.display_name}", default, "PNG image (*.png)")
+        if not path:
+            return
+        try:
+            with open(path, "wb") as f:
+                f.write(png)
+            self.statusBar().showMessage(f"Screenshot saved: {path}", 8000)
+        except OSError as e:
+            QMessageBox.warning(self, "Screenshot", f"Could not save the screenshot:\n{e}")
+
+    def device_menu(self, dev: Device, pos):
+        menu = QMenu(self)
+        menu.addAction("Open", lambda: self.open_device(dev.key))
+        menu.addAction("✎ Rename...", lambda: self.rename_device(dev))
+        shot = menu.addAction("📷 Screenshot", lambda: self.take_screenshot(dev))
+        shot.setEnabled(dev.state == ONLINE)
+        menu.addSeparator()
+        menu.addAction("Unlink...", lambda: self.confirm_unlink(dev))
+        menu.exec(pos)
+
+    def _list_menu(self, pos):
+        item = self.list.itemAt(pos)
+        dev = self.devices.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+        if dev:
+            self.device_menu(dev, self.list.viewport().mapToGlobal(pos))
 
     # -- right side: overview of all PCs <-> one opened PC, in the same window
     def open_device(self, key: str):
@@ -845,8 +1009,8 @@ class MainWindow(QMainWindow):
         self.list.clearSelection()
         self.list.blockSignals(False)
         self.panel.bind(None)
-        self.refresh_grid()
         self.stack.setCurrentWidget(self.grid)
+        self.refresh_grid()  # also starts the live pictures
 
     def _make_tray(self):
         try:
@@ -862,17 +1026,17 @@ class MainWindow(QMainWindow):
 
     def on_alert(self, dev: Device, kind: str, text: str):
         stamp = time.strftime("%H:%M:%S")
-        self.alerts.insert(0, (stamp, dev.name, kind, text))
+        self.alerts.insert(0, (stamp, dev.display_name, kind, text))
         del self.alerts[200:]
         self.alerts_btn.setText(f"⚠ Security alerts ({len(self.alerts)})")
-        self.statusBar().showMessage(f"⚠ {dev.name}: {text}", 15000)
+        self.statusBar().showMessage(f"⚠ {dev.display_name}: {text}", 15000)
         item = self.items.get(dev.key)
         if item:
             item.setToolTip(f"Last alert {stamp}: {text}")
         if self.tray:
             try:
                 from PyQt6.QtWidgets import QSystemTrayIcon
-                self.tray.showMessage(f"⚠ {dev.name} - unusual activity", text,
+                self.tray.showMessage(f"⚠ {dev.display_name} - unusual activity", text,
                                       QSystemTrayIcon.MessageIcon.Warning, 12000)
             except Exception:
                 pass
@@ -903,11 +1067,11 @@ class MainWindow(QMainWindow):
         self.refresh_item(dev)
         self.update_count()
         if new == ONLINE:
-            self.statusBar().showMessage(f"{dev.name} is online and connected", 6000)
+            self.statusBar().showMessage(f"{dev.display_name} is online and connected", 6000)
         elif new == OFFLINE and old != OFFLINE:
-            self.statusBar().showMessage(f"{dev.name}: {dev.status_text().lower()}", 8000)
+            self.statusBar().showMessage(f"{dev.display_name}: {dev.status_text().lower()}", 8000)
         elif new == UNPAIRED:
-            self.statusBar().showMessage(f"{dev.name} found - click it and enter its PIN to pair", 8000)
+            self.statusBar().showMessage(f"{dev.display_name} found - click it and enter its PIN to pair", 8000)
 
     def device_identified(self, dev: Device):
         """A device told us its id: merge duplicates and re-key manually added entries."""
@@ -934,7 +1098,7 @@ class MainWindow(QMainWindow):
         if dev is None:
             dev = self.add_device(info)
             self.persist()
-            self.statusBar().showMessage(f"Found {dev.name}", 5000)
+            self.statusBar().showMessage(f"Found {dev.display_name}", 5000)
         else:
             if (dev.host, dev.port) != (info["host"], info["port"]) and dev.conn is None:
                 dev.host, dev.port = info["host"], info["port"]  # PC got a new IP address
@@ -967,17 +1131,19 @@ class MainWindow(QMainWindow):
 
     def remove_selected(self):
         dev = self.selected()
-        if not dev:
-            return
+        if dev:
+            self.confirm_unlink(dev)
+
+    def confirm_unlink(self, dev: Device):
         note = ("\n\nThe PC will also forget this controller." if dev.state == ONLINE else
                 "\n\nThe PC is offline, so it keeps trusting this controller until you reset its PIN.")
-        if QMessageBox.question(self, "Unlink", f"Unlink {dev.name} and remove it from the list?{note}") \
+        if QMessageBox.question(self, "Unlink", f"Unlink {dev.display_name} and remove it from the list?{note}") \
                 == QMessageBox.StandardButton.Yes:
             self.unlink_device(dev)
 
     def unlink_device(self, dev: Device, delay_ms: int = 700):
         """Tell the PC to forget this controller (if reachable), then drop it from the list."""
-        dev_id, name = dev.id, dev.name
+        dev_id, name = dev.id, dev.display_name
         if dev.state == ONLINE and dev.send({"cmd": "unpair"}):
             self.statusBar().showMessage(f"Unlinking {name}...", 5000)
         else:
@@ -1009,6 +1175,8 @@ class MainWindow(QMainWindow):
             self.show_overview()
             return
         if self.panel.dev is not dev:
+            self.stack.setCurrentWidget(self.panel)
+            self.update_live_wall()  # stop the small pictures before the full view may start
             self.panel.bind(dev)
         self.stack.setCurrentWidget(self.panel)
 

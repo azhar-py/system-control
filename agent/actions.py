@@ -14,21 +14,6 @@ class Actions:
     def _run(self, args):
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def set_wallpaper(self, path: str) -> None:
-        if self.dry_run:
-            return self.log(f"[dry-run] set wallpaper {path}")
-        if IS_WINDOWS:
-            import ctypes
-            # SPI_SETDESKWALLPAPER=20, SPIF_UPDATEINIFILE|SPIF_SENDCHANGE=3
-            if not ctypes.windll.user32.SystemParametersInfoW(20, 0, path, 3):
-                raise RuntimeError("SystemParametersInfoW failed")
-        elif sys.platform.startswith("linux"):
-            uri = "file://" + path
-            for key in ("picture-uri", "picture-uri-dark"):
-                self._run(["gsettings", "set", "org.gnome.desktop.background", key, uri])
-        else:
-            raise RuntimeError("wallpaper change not supported on this OS")
-
     def lock(self) -> None:
         if self.dry_run:
             return self.log("[dry-run] lock")

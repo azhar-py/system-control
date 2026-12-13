@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## v0.5.0: Live wall, rename, screenshots, updates
+- **Controller: live "All computers" page.** Every connected PC's screen moves live in its tile (small,
+  light stream), so you can watch all PCs at once. Opening a PC switches to its full view.
+- **Controller: rename computers.** "✎ Rename..." on the PC page, or right-click a PC in the list or on
+  a tile. The name is yours (kept in the controller); the PC's own name is shown next to it.
+- **Controller: sharper screen.** New *Full HD (sharpest)* quality, *High* is now the default, colour text
+  is no longer smeared (no JPEG chroma subsampling at high quality), and the picture is drawn at your
+  screen's real pixel density (sharp on 125%/150% displays; mouse mapping adjusted to match).
+- **Controller: 📷 Screenshot** saves a full-resolution PNG of the PC's screen.
+- **Removed: change wallpaper** (controller button and agent command).
+- **Agent: no pop-up notifications.** Controller actions (connect, view, screenshot, remote control,
+  listening, power) are no longer announced on the managed PC. They are still recorded in the agent's
+  Activity list and `agent.log`, and security alerts still reach the controller. A sent message still
+  shows as a message box.
+- **Agent: version shown** in the window, title bar and tray tooltip; both programs carry version and
+  publisher details in their file properties.
+- **Installers: publisher Acelizum Technologies** (http://acelizumtechnologies.com), and running a newer
+  setup over an installed copy shows **Update** from the old to the new version (or *Reinstall* for the
+  same version). The running program is stopped first so its file can be replaced.
+- Non-tag builds now carry the real version number instead of 0.0.0.
+
 - **Controller: "All computers" overview.** The right side shows every PC as a tile (connected first);
   click one to open it in the same window, "← All computers" goes back.
 - **Agent: one-time PINs.** After a controller pairs, the agent makes a new PIN, so a PIN someone saw

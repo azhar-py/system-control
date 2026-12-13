@@ -5,9 +5,10 @@
 Control Windows PCs on the same WiFi / LAN from one app. Open the **Controller**, see every PC
 running the **Agent** (online or offline), and then:
 
-- 🖥️ view their screen live
+- 🖥️ view their screen live, and see **every PC's screen live at once** on the "All computers" page
+- 📷 save a full-resolution **screenshot** of any PC
+- ✎ give each PC your own **name** in the controller
 - 🖱️ control their mouse and keyboard
-- 🖼️ change their desktop wallpaper
 - 🔒 lock, sleep, restart or shut them down
 - 💬 pop up a message on their screen
 - 🔊 **hear their sound** (YouTube, music, calls) and 🎤 **their microphone** on your PC
@@ -29,8 +30,10 @@ Prefer no installer? The plain programs are also on the
 [agent.exe](https://github.com/azhar-py/system-control/releases/latest/download/agent.exe),
 [control.exe](https://github.com/azhar-py/system-control/releases/latest/download/control.exe).
 
-> Windows SmartScreen may warn about an unknown publisher because the installers are not code-signed.
-> Click **More info → Run anyway**. The installers are per-user, so they need no administrator rights.
+> The installers are published by **Acelizum Technologies** (shown in Windows *Installed apps* and in each
+> file's Properties). Running a newer setup over an installed copy shows **Update** (old → new version)
+> and keeps your settings. Windows SmartScreen may still say "unknown publisher" until the installers are
+> code-signed: click **More info → Run anyway**. The installers are per-user, so they need no administrator rights.
 
 ## Quick start
 
@@ -79,19 +82,11 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 - **Restarts and network changes:** on every start it refreshes its Windows startup entry, and if the WiFi
   connects late or the PC gets a new IP address it re-announces itself within ~10 seconds.
 
-**Windows notifications** pop up on the managed PC whenever:
-
-| Event | Notification |
-|---|---|
-| A controller connects / disconnects | "Controller connected: NAME (IP)" |
-| Someone starts viewing the screen | "NAME is viewing this screen" |
-| Remote mouse/keyboard is used | "NAME is controlling this PC" |
-| Wallpaper is changed | "Wallpaper changed by NAME" |
-| Lock / sleep / restart / shut down | "NAME requested: shutdown" |
-| New pairing or a wrong PIN | "Paired with new controller…" / "Wrong PIN attempt…" |
-| Someone listens to the PC's sound or microphone | "NAME is listening to this PC's sound / microphone" |
-| Someone speaks through the PC's speakers | "NAME is speaking to this PC" |
-| A message is sent | A message box with the text |
+**No pop-up notifications.** Nothing on the managed PC announces what a controller does (connecting,
+viewing the screen, screenshots, remote control, listening, power actions). Everything is still written to
+the agent window's **Activity** list and to `agent.log`, and security alerts (wrong PINs, a tampered trust
+file) are still sent to your controller. The only thing that appears on screen is a **message you send**,
+shown as a message box.
 
 Agent options (run from a terminal, or add to a shortcut):
 
@@ -114,12 +109,14 @@ Settings and the log live in `%APPDATA%\SystemControl\` (`agent.json`, `agent.lo
 | **Device list** | Remembers your PCs between runs. Colored dot + status: *Connected*, *Not paired - click to pair*, *Offline*, *Shut down*, *Restarting...*, *Asleep* |
 | **Add by IP...** | Add a PC manually (use it if automatic discovery is blocked by your router) |
 | **Unlink** | Removes a PC from the list **and** tells the PC to forget this controller (if the PC is offline it keeps trusting you until its PIN is reset) |
-| **Start screen view** | Live view. Quality: Low / Medium / High (speed vs sharpness) |
+| **All computers** page | Live picture of every connected PC's screen at once. Click a tile to open that PC, right-click to rename / screenshot / unlink |
+| **✎ Rename...** | Your own name for the PC (only in this controller; its Windows computer name is unchanged). Also on the right-click menu of the list |
+| **Start screen view** | Live view. Quality: Low / Medium / High (default) / Full HD (sharpest, full resolution) |
+| **📷 Screenshot** | Saves a full-resolution PNG of the PC's screen |
 | **Remote control** checkbox | Your mouse and keyboard go to the remote PC while over the screen view. Untick to get them back |
 | **🔊 Hear PC sound** | Plays what the remote PC is playing (YouTube, music, a call) on your speakers |
 | **🎤 Hear PC microphone** | Plays the remote PC's microphone on your speakers |
 | **🗣 Talk to PC** | While ticked, your microphone is sent and plays on the remote PC's speakers |
-| **Change wallpaper** | Pick an image (up to 30 MB) and it becomes the remote desktop background |
 | **Send message** | Shows a pop-up with your text on the remote PC |
 | **Lock** | Locks the remote PC |
 | **Sleep / Restart / Shut down** | Power actions (asks you to confirm first) |
@@ -169,8 +166,6 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
   microphone. On Windows 10/11 check *Settings → Privacy → Microphone → Let desktop apps access your
   microphone*. If "Talk to PC" fails, check *your* PC's microphone permission too.
 - **Sound is delayed or choppy**: audio is raw (not compressed) and buffered ~100 ms; weak WiFi adds delay.
-- **No notifications**: check Windows *Settings → System → Notifications* and that Focus Assist /
-  Do Not Disturb is off.
 
 ## Security
 
@@ -178,15 +173,15 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
 - After pairing, the controller gets a random token stored per device. *Reset PIN* revokes all tokens.
 - **Traffic is not encrypted yet** (no TLS). Use it only on a trusted home or office network, never on
   public WiFi or over the internet. Don't expose port 8765 to the internet.
-- The agent always notifies the PC's user when someone connects, views the screen, takes control,
-  listens to its sound/microphone or speaks to it. Listening to the microphone can be switched off in the
-  agent window, and `--no-audio` disables all audio.
+- The agent does **not** show pop-ups when someone connects, views the screen, takes control or listens.
+  Every action is recorded in the agent window's Activity list and in `agent.log`. Listening to the
+  microphone can be switched off in the agent window, and `--no-audio` disables all audio.
 - Run the agent only on PCs you own or are authorized to manage, and tell their users.
 
 ## Project layout
 
 ```
-agent/        agent.py (server, pairing, commands), ui.py (window, tray, notifications),
+agent/        agent.py (server, pairing, commands), ui.py (window, tray),
               actions.py (Windows actions), screen.py (capture), inputctl.py (mouse/keyboard)
 controller/   controller.py (PyQt6 app: device list, auto-reconnect, remote screen)
 common/       protocol.py (shared constants and helpers), audio.py (capture/playback)
@@ -199,7 +194,7 @@ Tests: `python tests/e2e.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offsc
 ### Protocol (JSON over WebSocket; screen frames are binary JPEG)
 
 The agent sends `hello`; the controller replies `pair {pin, name}` (first time) or `auth {token, name}`.
-Commands after login: `info`, `screen_start {fps, quality, scale}`, `screen_stop`, `set_wallpaper {data}`,
+Commands after login: `info`, `screen_start {fps, quality, scale}`, `screen_stop`, `screenshot` (reply carries a base64 `png`),
 `message {text}`, `lock`, `sleep`, `restart`, `shutdown`, `mouse {action, x, y, button, dy}`,
 `key {key, mods}`, `type {text}`, `audio_start {source: system|mic}`, `audio_stop {source}`,
 `voice_start`, `voice_stop`.
