@@ -3,8 +3,11 @@
 ## Unreleased
 - **Controller: 🔊 Listen** replaces the three sound buttons: one click and what the PC is playing
   (YouTube, music, calls) plays on your speakers; click again to stop. Works with v0.5.0 agents too.
+- **Agent: Allow others to listen to this PC's sound** checkbox (on by default). Unticking it refuses
+  *Listen* and cuts off anyone listening right now. `--no-sound` (or the old `--no-audio`) blocks it
+  whatever the checkbox says.
 - **Removed: Hear PC microphone and Talk to PC.** The agent no longer records its microphone or plays
-  a controller's voice (`voice_*` commands, the microphone checkbox and `--no-audio` are gone).
+  a controller's voice (`voice_*` commands and the microphone checkbox are gone).
 
 ## v0.5.0: Live wall, rename, screenshots, updates
 - **Controller: live "All computers" page.** Every connected PC's screen moves live in its tile (small,

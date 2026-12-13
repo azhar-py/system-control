@@ -41,7 +41,8 @@ MAX_FAILS_ALL = 15  # wrong PINs from all addresses together within LOCKOUT_SECO
 
 
 class Agent:
-    def __init__(self, port: int = DEFAULT_PORT, dry_run: bool = False, allow_input: bool = True):
+    def __init__(self, port: int = DEFAULT_PORT, dry_run: bool = False, allow_input: bool = True,
+                 allow_sound: bool = True):
         self.port = port
         self.cfg_path = config_dir() / "agent.json"
         self.cfg = load_json(self.cfg_path, {})
@@ -53,7 +54,9 @@ class Agent:
             self.cfg["pin"] = f"{secrets.randbelow(10**6):06d}"
             changed = True
         self.cfg.setdefault("tokens", [])
-        self.cfg.pop("allow_mic", None)  # setting from the removed audio feature
+        self.cfg.pop("allow_mic", None)  # setting from the removed microphone feature
+        self.cfg.setdefault("allow_sound", True)  # agent window checkbox: others may listen to this PC
+        self.sound_forbidden = not allow_sound  # --no-sound: refused whatever the checkbox says
         if changed:
             save_json(self.cfg_path, self.cfg)
         self.name = socket.gethostname()
@@ -173,7 +176,26 @@ class Agent:
             asyncio.run_coroutine_threadsafe(ws.send(prefix + chunk), self.loop).add_done_callback(done)
         return send
 
+    def sound_allowed(self) -> bool:
+        return not self.sound_forbidden and bool(self.cfg.get("allow_sound", True))
+
+    def set_allow_sound(self, allowed: bool) -> None:
+        """Agent window checkbox. Turning it off also cuts off anyone listening right now."""
+        self.cfg["allow_sound"] = bool(allowed)
+        self.save_cfg()
+        if not allowed:
+            for sess in list(self.sessions.values()):
+                if self._sound_stop(sess) and self.loop:  # tell the controller so its Listen button resets
+                    asyncio.run_coroutine_threadsafe(
+                        self._reply(sess["ws"], "audio_start", ok=False, source="system",
+                                    detail="listening was turned off on this PC"), self.loop)
+        self.emit("Listening to this PC's sound is " + ("allowed" if allowed else "turned off"))
+
     async def _sound_start(self, ws, sess: dict) -> str:
+        if self.sound_forbidden:
+            raise ValueError("listening is disabled on this PC (--no-sound)")
+        if not self.sound_allowed():
+            raise ValueError("listening is turned off on this PC")
         self._sound_stop(sess)
         cap = SoundCapture(self._sound_sender(ws))
         try:
@@ -495,6 +517,8 @@ def main():
     p.add_argument("--background", action="store_true", help="start hidden in the system tray")
     p.add_argument("--no-gui", action="store_true", help="headless: no window, no tray")
     p.add_argument("--no-input", action="store_true", help="refuse remote mouse/keyboard control")
+    p.add_argument("--no-sound", "--no-audio", action="store_true", dest="no_sound",
+                   help="refuse letting controllers listen to this PC's sound")
     p.add_argument("--install-startup", action="store_true", help="run the agent at Windows login")
     p.add_argument("--remove-startup", action="store_true")
     p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
@@ -515,7 +539,8 @@ def main():
         except Exception:
             pass
 
-    agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input)
+    agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input,
+                  allow_sound=not args.no_sound)
     print(f"\n  SystemControl Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n", flush=True)
 
     ui = None

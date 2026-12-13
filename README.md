@@ -72,6 +72,8 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 - **Pairing PIN** to enter in the controller the first time (with *Copy PIN*).
 - **Connected controllers** list, updated live.
 - **Activity log** of everything that happens.
+- **Allow others to listen to this PC's sound** checkbox (on by default; untick to block *Listen* and
+  cut off anyone listening right now).
 - **Start with Windows** checkbox.
 - **Reset PIN / forget controllers** to revoke all access.
 - Closing the window only hides it to the tray; the agent keeps running.
@@ -93,6 +95,7 @@ Agent options (run from a terminal, or add to a shortcut):
 | `--background` | Start hidden in the tray (used by auto-start) |
 | `--no-gui` | Headless: no window or tray |
 | `--no-input` | Refuse remote mouse/keyboard control on this PC |
+| `--no-sound` | Refuse *Listen* on this PC whatever the checkbox says (`--no-audio` still works too) |
 | `--install-startup` / `--remove-startup` | Add / remove the Windows auto-start entry |
 | `--dry-run` | Log actions instead of doing them (testing) |
 | `--port N` | Use a different port (default 8765) |
@@ -168,7 +171,8 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
 - **Traffic is not encrypted yet** (no TLS). Use it only on a trusted home or office network, never on
   public WiFi or over the internet. Don't expose port 8765 to the internet.
 - The agent does **not** show pop-ups when someone connects, views the screen, takes control or listens.
-  Every action is recorded in the agent window's Activity list and in `agent.log`.
+  Every action is recorded in the agent window's Activity list and in `agent.log`. Listening can be
+  switched off in the agent window, and `--no-sound` blocks it completely.
 - Run the agent only on PCs you own or are authorized to manage, and tell their users.
 
 ## Project layout
@@ -182,7 +186,7 @@ tests/        e2e.py (agent protocol), controller_flow.py (pair, offline, auto-r
 assets/ (icons), tools/make_icons.py, build.py, build_windows.bat, .github/workflows/build.yml
 ```
 
-Tests: `python tests/e2e.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offscreen`) `python tests/controller_flow.py`.
+Tests: `python tests/e2e.py`, `python tests/sound_optout.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offscreen`) `python tests/controller_flow.py`.
 
 ### Protocol (JSON over WebSocket; screen frames are binary JPEG)
 
