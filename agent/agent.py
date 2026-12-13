@@ -202,6 +202,11 @@ class Agent:
             await asyncio.get_running_loop().run_in_executor(None, cap.open)
         except AudioError as e:
             raise ValueError(f"cannot record this PC's sound: {e}")
+        # Opening the device runs off the event loop, so listening may have been
+        # turned off (or the controller dropped) meanwhile. Check again before going live.
+        if not self.sound_allowed() or self.sessions.get(id(ws)) is not sess:
+            cap.stop()
+            raise ValueError("listening was turned off on this PC")
         sess["sound"] = cap
         self.emit(f"{sess['name']} is listening to this PC's sound")
         return "listening to PC sound"
