@@ -750,7 +750,7 @@ class DevicePanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"SystemControl Controller  v{VERSION}")
+        self.setWindowTitle(f"Control  v{VERSION}")
         self.resize(1100, 700)
         self.store_path = config_dir() / "controller.json"
         stored = load_json(self.store_path, {})
@@ -944,7 +944,7 @@ class MainWindow(QMainWindow):
             if not QSystemTrayIcon.isSystemTrayAvailable():
                 return None
             tray = QSystemTrayIcon(QIcon(resource_path("assets/control.ico")), self)
-            tray.setToolTip("SystemControl")
+            tray.setToolTip("Control")
             tray.show()
             return tray
         except Exception:

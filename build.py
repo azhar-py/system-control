@@ -41,11 +41,11 @@ def version_file(exe: str, description: str) -> str:
 
 
 pyi.run(COMMON + ["--name", "agent", "--icon", "assets/agent.ico",
-                  "--version-file", version_file("agent", "SystemControl Agent"),
+                  "--version-file", version_file("agent", "Agent"),
                   "--hidden-import", "pystray._win32",
                   "--hidden-import", "pynput.keyboard._win32", "--hidden-import", "pynput.mouse._win32",
                   "run_agent.py"])
 pyi.run(COMMON + ["--name", "control", "--icon", "assets/control.ico",
-                  "--version-file", version_file("control", "SystemControl Controller"),
+                  "--version-file", version_file("control", "Control"),
                   "run_controller.py"])
 print(f"Built v{VERSION}: dist/agent.exe and dist/control.exe", file=sys.stderr)

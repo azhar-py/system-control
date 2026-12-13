@@ -516,7 +516,7 @@ def _selftest() -> int:
 
 
 def main():
-    p = argparse.ArgumentParser(description="SystemControl Agent")
+    p = argparse.ArgumentParser(description="Agent")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--dry-run", action="store_true", help="log power actions instead of doing them")
     p.add_argument("--background", action="store_true", help="start hidden in the system tray")
@@ -546,7 +546,7 @@ def main():
 
     agent = Agent(port=args.port, dry_run=args.dry_run, allow_input=not args.no_input,
                   allow_sound=not args.no_sound)
-    print(f"\n  SystemControl Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n", flush=True)
+    print(f"\n  Agent '{agent.name}'  |  pairing PIN: {agent.pin}\n", flush=True)
 
     ui = None
     if not args.no_gui:

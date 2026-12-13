@@ -41,10 +41,10 @@ class Tray:
         try:
             import pystray
             menu = pystray.Menu(
-                pystray.MenuItem("Open SystemControl Agent", lambda: self.ui.post("show"), default=True),
+                pystray.MenuItem("Open Agent", lambda: self.ui.post("show"), default=True),
                 pystray.MenuItem("Quit", lambda: self.ui.post("quit")),
             )
-            self.icon = pystray.Icon("SystemControlAgent", make_icon(), f"SystemControl Agent v{VERSION}", menu)
+            self.icon = pystray.Icon("SystemControlAgent", make_icon(), f"Agent v{VERSION}", menu)
             self.icon.run_detached()
             return True
         except Exception:
@@ -65,7 +65,7 @@ class AgentUI:
         self.agent = agent
         self.cmds: queue.Queue = queue.Queue()  # tray-thread -> tk-thread requests
         self.root = tk.Tk()
-        self.root.title(f"SystemControl Agent  v{VERSION}")
+        self.root.title(f"Agent  v{VERSION}")
         try:
             self.root.iconbitmap(resource_path("assets/agent.ico"))  # Windows window/taskbar icon
         except Exception:
@@ -87,7 +87,7 @@ class AgentUI:
         pad = {"padx": 14}
         head = ttk.Frame(r)
         head.pack(fill="x", pady=(12, 0), **pad)
-        ttk.Label(head, text="SystemControl Agent", font=("Segoe UI", 16, "bold")).pack(side="left")
+        ttk.Label(head, text="Agent", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Label(head, text=f"Version {VERSION}", foreground="#6b7280").pack(side="right", anchor="s", pady=(0, 4))
         self.status = ttk.Label(r, text="", foreground="#15803d")
         self.status.pack(anchor="w", **pad)
@@ -193,7 +193,7 @@ class AgentUI:
         self.agent.cfg["autostart_asked"] = True
         self.agent.save_cfg()
         if messagebox.askyesno(
-                "SystemControl Agent: one-time setup",
+                "Agent: one-time setup",
                 "Allow this PC to be managed from your Controller?\n\n"
                 "If you choose Yes, the agent will:\n"
                 " - start automatically with Windows, silently in the background (no more questions)\n"
@@ -224,7 +224,7 @@ class AgentUI:
                 elif ev[0] == "fatal":
                     self.status.config(text="● Stopped", foreground="#b91c1c")
                     self.show()
-                    messagebox.showerror("SystemControl Agent", ev[1], parent=self.root)
+                    messagebox.showerror("Agent", ev[1], parent=self.root)
                     self.quit()
         except queue.Empty:
             pass

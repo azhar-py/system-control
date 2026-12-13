@@ -1,6 +1,6 @@
 ; Shared [Code] for both installers: detects an existing install and turns the wizard into an
 ; "Update" (old version -> new version), and stops the running program so its .exe can be replaced.
-; Needs AppName, AppVer and AppExe to be #defined by the including script.
+; Needs AppName, AppIdent, AppVer and AppExe to be #defined by the including script.
 
 [Code]
 var
@@ -8,7 +8,7 @@ var
 
 function UninstallKey(): String;
 begin
-  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppName}_is1';
+  Result := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdent}_is1';
 end;
 
 function GetPrevVersion(): String;

@@ -41,7 +41,7 @@ Prefer no installer? The plain programs are also on the
    - Allow the Windows Firewall prompt for **Private networks**.
    - The first launch shows a **one-time setup** window with the **6-digit PIN**. Choose **Yes** to let it
      run at every login. Note the PIN, then you can close the window — it keeps running in the tray.
-2. **On your PC:** run **Controller-Setup.exe**, then open **SystemControl Controller** from
+2. **On your PC:** run **Controller-Setup.exe**, then open **Control** from
    the new **desktop icon**.
 3. The managed PC appears in the list. Click it, enter the PIN **once**, and you're connected.
 

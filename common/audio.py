@@ -23,6 +23,18 @@ def fake() -> bool:
     return os.environ.get("SYSTEMCONTROL_FAKE_AUDIO") == "1"
 
 
+def _com_init():
+    """Windows audio (WASAPI) is COM: every thread that touches it must initialise COM first, or calls
+    fail with 0x800401F0 (CO_E_NOTINITIALIZED). soundcard only does this for the thread that imports it,
+    so each worker thread does it for itself. Returns ole32 when CoUninitialize is owed, else None."""
+    if os.name != "nt" or fake():
+        return None
+    import ctypes
+    ole32 = ctypes.windll.ole32
+    hr = ole32.CoInitializeEx(None, 0x0)  # COINIT_MULTITHREADED, as soundcard uses
+    return ole32 if hr >= 0 else None  # S_OK / S_FALSE need balancing; RPC_E_CHANGED_MODE does not
+
+
 class _Worker(threading.Thread):
     """Thread that opens a device, reports readiness (or the error), then loops until stopped."""
 
@@ -46,12 +58,15 @@ class _Worker(threading.Thread):
         self._stop_evt.set()
 
     def run(self):
+        com = _com_init()
         try:
             self._loop()
         except Exception as e:  # device missing, in use, no permission...
             self.error = e
         finally:
             self._ready.set()
+            if com:
+                com.CoUninitialize()
 
     def _loop(self):
         raise NotImplementedError
