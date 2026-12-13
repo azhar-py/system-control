@@ -170,7 +170,9 @@ class Agent:
             pending[0] -= 1
 
         def send(chunk: bytes):
-            if pending[0] > 8 or self.loop is None:
+            # ~25 chunks is ~0.6 s: rides out bursts from the screen stream sharing this connection
+            # (dropping at 8 left audible gaps) but still gives up on a truly stuck network.
+            if pending[0] > 25 or self.loop is None:
                 return
             pending[0] += 1
             asyncio.run_coroutine_threadsafe(ws.send(prefix + chunk), self.loop).add_done_callback(done)

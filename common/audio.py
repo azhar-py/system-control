@@ -13,6 +13,10 @@ import time
 
 FRAME_SOUND = 2
 RATE, CHANNELS, BLOCK = 44100, 2, 1024  # BLOCK frames per chunk (~23 ms)
+# Size of the Windows audio buffer itself (soundcard's "blocksize"). It must outlast any pause in our
+# Python threads (GIL, screen decoding, network): at one BLOCK (23 ms) every hiccup was an audible
+# crackle (player ran dry) or a lost slice of sound (recorder overflowed). 200 ms absorbs those.
+DEVICE_BUFFER = RATE // 5
 
 
 class AudioError(Exception):
@@ -111,7 +115,7 @@ class SoundCapture(_Worker):
             return
         import numpy as np
         import soundcard as sc
-        with _loopback_device(sc).recorder(samplerate=RATE, channels=CHANNELS, blocksize=BLOCK) as rec:
+        with _loopback_device(sc).recorder(samplerate=RATE, channels=CHANNELS, blocksize=DEVICE_BUFFER) as rec:
             self._ready.set()
             while not self._stop_evt.is_set():
                 data = rec.record(numframes=BLOCK)
@@ -121,11 +125,15 @@ class SoundCapture(_Worker):
 class Player(_Worker):
     """Plays PCM chunks fed with feed() on the default speakers, with a small jitter buffer."""
 
-    PREBUFFER = 3  # chunks to collect before starting, smooths out network jitter
+    # Jitter buffer, in chunks of ~23 ms. Sound shares the connection with the screen stream, so it
+    # arrives in bursts: collect ~140 ms before playing, and cap the backlog at ~600 ms (dropping the
+    # oldest) so a long stall doesn't leave you listening seconds behind.
+    PREBUFFER = 6
+    MAX_BACKLOG = 26
 
     def __init__(self):
         super().__init__()
-        self.q: queue.Queue = queue.Queue(maxsize=40)
+        self.q: queue.Queue = queue.Queue(maxsize=self.MAX_BACKLOG)
         self.received_bytes = 0
 
     def feed(self, pcm: bytes):
@@ -150,7 +158,7 @@ class Player(_Worker):
             return
         import numpy as np
         import soundcard as sc
-        with sc.default_speaker().player(samplerate=RATE, channels=CHANNELS, blocksize=BLOCK) as out:
+        with sc.default_speaker().player(samplerate=RATE, channels=CHANNELS, blocksize=DEVICE_BUFFER) as out:
             self._ready.set()
             started = False
             while not self._stop_evt.is_set():
