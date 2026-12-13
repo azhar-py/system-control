@@ -11,8 +11,7 @@ running the **Agent** (online or offline), and then:
 - 🖱️ control their mouse and keyboard
 - 🔒 lock, sleep, restart or shut them down
 - 💬 pop up a message on their screen
-- 🔊 **hear their sound** (YouTube, music, calls) and 🎤 **their microphone** on your PC
-- 🗣 **talk to them**: your voice plays on their speakers
+- 🔊 **listen** to their sound (YouTube, music, calls) on your PC
 
 > **Use only on PCs you own or have permission to manage.** Read [Security](#security) first.
 
@@ -73,7 +72,6 @@ When started it shows a window and a **tray icon** (bottom-right of the taskbar)
 - **Pairing PIN** to enter in the controller the first time (with *Copy PIN*).
 - **Connected controllers** list, updated live.
 - **Activity log** of everything that happens.
-- **Allow others to listen to this PC's microphone** checkbox (on by default; untick to block it).
 - **Start with Windows** checkbox.
 - **Reset PIN / forget controllers** to revoke all access.
 - Closing the window only hides it to the tray; the agent keeps running.
@@ -95,7 +93,6 @@ Agent options (run from a terminal, or add to a shortcut):
 | `--background` | Start hidden in the tray (used by auto-start) |
 | `--no-gui` | Headless: no window or tray |
 | `--no-input` | Refuse remote mouse/keyboard control on this PC |
-| `--no-audio` | Refuse all audio: listening to sound/microphone and playing voice |
 | `--install-startup` / `--remove-startup` | Add / remove the Windows auto-start entry |
 | `--dry-run` | Log actions instead of doing them (testing) |
 | `--port N` | Use a different port (default 8765) |
@@ -114,9 +111,7 @@ Settings and the log live in `%APPDATA%\SystemControl\` (`agent.json`, `agent.lo
 | **Start screen view** | Live view. Quality: Low / Medium / High (default) / Full HD (sharpest, full resolution) |
 | **📷 Screenshot** | Saves a full-resolution PNG of the PC's screen |
 | **Remote control** checkbox | Your mouse and keyboard go to the remote PC while over the screen view. Untick to get them back |
-| **🔊 Hear PC sound** | Plays what the remote PC is playing (YouTube, music, a call) on your speakers |
-| **🎤 Hear PC microphone** | Plays the remote PC's microphone on your speakers |
-| **🗣 Talk to PC** | While ticked, your microphone is sent and plays on the remote PC's speakers |
+| **🔊 Listen** | Plays what the remote PC is playing (YouTube, music, a call) on your speakers. Click again to stop |
 | **Send message** | Shows a pop-up with your text on the remote PC |
 | **Lock** | Locks the remote PC |
 | **Sleep / Restart / Shut down** | Power actions (asks you to confirm first) |
@@ -162,10 +157,9 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
 - **Clicks land in the wrong place**: only the primary monitor is controlled.
 - **Remote control doesn't affect some windows**: Windows blocks input to apps running as administrator
   unless the agent is also run as administrator. Ctrl+Alt+Del and the login screen can't be controlled.
-- **No sound / "cannot open the microphone"**: the PC needs working speakers (for *PC sound*) or a
-  microphone. On Windows 10/11 check *Settings → Privacy → Microphone → Let desktop apps access your
-  microphone*. If "Talk to PC" fails, check *your* PC's microphone permission too.
-- **Sound is delayed or choppy**: audio is raw (not compressed) and buffered ~100 ms; weak WiFi adds delay.
+
+- **No sound when listening**: the remote PC needs a working playback device (speakers or headphones,
+  even muted ones are fine). Sound is raw (not compressed) and buffered ~100 ms; weak WiFi adds delay.
 
 ## Security
 
@@ -174,8 +168,7 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
 - **Traffic is not encrypted yet** (no TLS). Use it only on a trusted home or office network, never on
   public WiFi or over the internet. Don't expose port 8765 to the internet.
 - The agent does **not** show pop-ups when someone connects, views the screen, takes control or listens.
-  Every action is recorded in the agent window's Activity list and in `agent.log`. Listening to the
-  microphone can be switched off in the agent window, and `--no-audio` disables all audio.
+  Every action is recorded in the agent window's Activity list and in `agent.log`.
 - Run the agent only on PCs you own or are authorized to manage, and tell their users.
 
 ## Project layout
@@ -184,7 +177,7 @@ The Inno Setup scripts live in `installer/`. PyInstaller can't build Windows pro
 agent/        agent.py (server, pairing, commands), ui.py (window, tray),
               actions.py (Windows actions), screen.py (capture), inputctl.py (mouse/keyboard)
 controller/   controller.py (PyQt6 app: device list, auto-reconnect, remote screen)
-common/       protocol.py (shared constants and helpers), audio.py (capture/playback)
+common/       protocol.py (shared constants and helpers), audio.py (PC sound capture/playback)
 tests/        e2e.py (agent protocol), controller_flow.py (pair, offline, auto-reconnect)
 assets/ (icons), tools/make_icons.py, build.py, build_windows.bat, .github/workflows/build.yml
 ```
@@ -196,11 +189,9 @@ Tests: `python tests/e2e.py` and (with `PYTHONPATH=.` and `QT_QPA_PLATFORM=offsc
 The agent sends `hello`; the controller replies `pair {pin, name}` (first time) or `auth {token, name}`.
 Commands after login: `info`, `screen_start {fps, quality, scale}`, `screen_stop`, `screenshot` (reply carries a base64 `png`),
 `message {text}`, `lock`, `sleep`, `restart`, `shutdown`, `mouse {action, x, y, button, dy}`,
-`key {key, mods}`, `type {text}`, `audio_start {source: system|mic}`, `audio_stop {source}`,
-`voice_start`, `voice_stop`.
+`key {key, mods}`, `type {text}`, `audio_start {source: system}`, `audio_stop`.
 
-Binary frames start with a type byte: `1` screen JPEG, `2` PC sound (44.1 kHz stereo), `4` PC microphone
-(16 kHz mono), `3` controller voice (16 kHz mono); audio is signed 16-bit PCM.
+Binary frames start with a type byte: `1` screen JPEG, `2` PC sound (signed 16-bit PCM, 44.1 kHz stereo).
 
 ## License
 

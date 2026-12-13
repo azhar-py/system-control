@@ -115,12 +115,9 @@ class AgentUI:
         self.log.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        self.mic = tk.BooleanVar(value=self.agent.cfg.get("allow_mic", True))
-        ttk.Checkbutton(r, text="Allow others to listen to this PC's microphone", variable=self.mic,
-                        command=lambda: self.agent.set_allow_mic(self.mic.get())).pack(anchor="w", pady=(10, 0), **pad)
         self.auto = tk.BooleanVar(value=is_autostart())
         chk = ttk.Checkbutton(r, text="Start with Windows (runs in the tray)", variable=self.auto, command=self.toggle_auto)
-        chk.pack(anchor="w", pady=(4, 0), **pad)
+        chk.pack(anchor="w", pady=(10, 0), **pad)
         if not IS_WINDOWS:
             chk.state(["disabled"])
         row = ttk.Frame(r)
@@ -194,7 +191,7 @@ class AgentUI:
                 "Allow this PC to be managed from your Controller?\n\n"
                 "If you choose Yes, the agent will:\n"
                 " - start automatically with Windows, silently in the background (no more questions)\n"
-                " - let paired controllers view the screen, use mouse/keyboard, play/record sound,\n"
+                " - let paired controllers view the screen, use mouse/keyboard, hear its sound,\n"
                 "   take screenshots and lock or shut down this PC\n\n"
                 "You can change this any time in the agent window.", parent=self.root):
             self.auto.set(True)

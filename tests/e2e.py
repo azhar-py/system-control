@@ -53,30 +53,25 @@ try:
     ws2.send(json.dumps({"cmd": "info"})); assert recv(ws2)["type"] == "info"  # connection still healthy
     print("input commands ok (dry-run)")
 
-    # ---- audio (fake sine-wave backend)
-    for source, ftype, size in (("system", 2, 4096), ("mic", 4, 1280)):
-        ws2.send(json.dumps({"cmd": "audio_start", "source": source}))
-        got, deadline = [], time.time() + 8
-        ok = None
-        while time.time() < deadline and (ok is None or len(got) < 5):
-            m = ws2.recv(timeout=5)
-            if isinstance(m, bytes):
-                assert m[0] == ftype and len(m) == size + 1, (m[0], len(m)); got.append(m)
-            else:
-                ok = json.loads(m); assert ok["ok"], ok
-        assert len(got) >= 5, "no audio frames"
-        ws2.send(json.dumps({"cmd": "audio_stop", "source": source}))
-        time.sleep(0.4)
-        while True:  # drain frames still in flight
-            try: ws2.recv(timeout=0.5)
-            except TimeoutError: break
-        print(f"audio '{source}' ok ({len(got)} frames of {size} bytes)")
-    ws2.send(json.dumps({"cmd": "audio_start", "source": "bogus"})); r = recv(ws2); assert not r["ok"] and r["source"] == "bogus"
-    ws2.send(json.dumps({"cmd": "voice_start"})); r = recv(ws2); assert r["ok"], r
-    for _ in range(10): ws2.send(bytes([3]) + b"\x00" * 1280)
-    time.sleep(0.5)
-    ws2.send(json.dumps({"cmd": "voice_stop"})); r = recv(ws2); assert r["ok"] and "KB" in r["detail"], r
-    print("voice to PC ok:", r["detail"])
+    # ---- listen: PC sound (fake sine-wave backend)
+    ws2.send(json.dumps({"cmd": "audio_start", "source": "system"}))
+    got, ok, deadline = [], None, time.time() + 8
+    while time.time() < deadline and (ok is None or len(got) < 5):
+        m = ws2.recv(timeout=5)
+        if isinstance(m, bytes):
+            assert m[0] == 2 and len(m) == 4097, (m[0], len(m)); got.append(m)
+        else:
+            ok = json.loads(m); assert ok["ok"], ok
+    assert len(got) >= 5, "no sound frames"
+    ws2.send(json.dumps({"cmd": "audio_stop", "source": "system"}))
+    time.sleep(0.4)
+    while True:  # drain frames still in flight
+        try: ws2.recv(timeout=0.5)
+        except TimeoutError: break
+    print(f"listen ok ({len(got)} sound frames)")
+    for bad in ({"cmd": "audio_start", "source": "mic"}, {"cmd": "voice_start"}):  # removed features
+        ws2.send(json.dumps(bad)); r = recv(ws2); assert not r["ok"], r
+    print("mic / voice refused ok")
 
     # ---- security alerts: a brute-force attempt is reported to the paired controller (ws2)
     for _ in range(3):

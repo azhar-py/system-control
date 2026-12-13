@@ -65,19 +65,10 @@ win.on_alert(dev, *got_alerts[0])
 assert win.alerts and win.alerts[0][1] == dev.name
 print("5b. controller got security alert:", got_alerts[0][1])
 
-results = []
-dev.result.connect(lambda c, ok, d: results.append((c, ok, d)))
-assert dev.audio_start("system")
-wait(lambda: dev.players and next(iter(dev.players.values())).received_bytes > 20000, 8, "sound arriving from the PC")
-print("4b. hearing PC sound ok:", next(iter(dev.players.values())).received_bytes, "bytes received")
-assert dev.audio_start("mic"); pump(0.6); assert len(dev.players) == 2
-dev.audio_stop("system"); dev.audio_stop("mic"); assert not dev.players
-assert dev.talk_start(); pump(0.8); dev.talk_stop()
-wait(lambda: any(c == "voice_stop" and ok for c, ok, d in results), 5, "voice_stop result")
-print("4c. talking to PC ok:", [d for c, ok, d in results if c == "voice_stop"][0])
-failed = []
-dev.audio_failed.connect(failed.append)
-dev.send({"cmd": "audio_start", "source": "bogus"}); wait(lambda: failed == ["bogus"], 5, "audio_failed signal")
+assert dev.listen_start()
+wait(lambda: dev.player and dev.player.received_bytes > 20000, 8, "sound arriving from the PC")
+print("4b. listening to PC sound ok:", dev.player.received_bytes, "bytes received")
+dev.listen_stop(); assert dev.player is None
 dev.send({"cmd": "shutdown"}); wait(lambda: dev.note == "Shut down", 5, "shutdown note")
 print("5. shutdown command -> note:", dev.note)
 agent.terminate(); agent.wait()

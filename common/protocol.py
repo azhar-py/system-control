@@ -9,6 +9,7 @@ APP_NAME = "SystemControl"
 VERSION = "0.5.0"
 DEFAULT_PORT = 8765
 SERVICE_TYPE = "_syscontrol._tcp.local."
+FRAME_SCREEN = 1  # binary WebSocket frames: type byte + JPEG (agent -> controller)
 MAX_MESSAGE = 64 * 1024 * 1024  # full-resolution screenshots are sent as base64 inside one message
 
 
