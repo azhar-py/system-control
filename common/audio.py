@@ -29,6 +29,9 @@ def _com_init():
     so each worker thread does it for itself. Returns ole32 when CoUninitialize is owed, else None."""
     if os.name != "nt" or fake():
         return None
+    # Import soundcard BEFORE initialising COM here: its first import calls CoInitializeEx itself and
+    # treats S_FALSE ("this thread already has COM") as a fatal error.
+    import soundcard  # noqa: F401
     import ctypes
     ole32 = ctypes.windll.ole32
     hr = ole32.CoInitializeEx(None, 0x0)  # COINIT_MULTITHREADED, as soundcard uses
@@ -58,8 +61,9 @@ class _Worker(threading.Thread):
         self._stop_evt.set()
 
     def run(self):
-        com = _com_init()
+        com = None
         try:
+            com = _com_init()
             self._loop()
         except Exception as e:  # device missing, in use, no permission...
             self.error = e
